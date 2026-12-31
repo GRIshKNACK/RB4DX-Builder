@@ -199,11 +199,6 @@ class UpdaterTab(QWidget):
 
         adv_row2 = QHBoxLayout()
         adv_row2.setSpacing(8)
-        adv_row2.addWidget(QLabel('WSL Distro:'))
-        self.distro_edit = QLineEdit(self.settings.get('wsl_distro', ''))
-        self.distro_edit.setPlaceholderText('Auto-detect Ubuntu')
-        self.distro_edit.setFixedWidth(140)
-        adv_row2.addWidget(self.distro_edit)
         adv_row2.addWidget(QLabel('orbis-pub-cmd.exe:'))
         self.packager_edit = QLineEdit(self.settings.get('last_packager', str(ROOT / 'inputs/tools/orbis-pub-cmd.exe')))
         adv_row2.addWidget(self.packager_edit, 1)
@@ -216,10 +211,7 @@ class UpdaterTab(QWidget):
         adv_row3.setSpacing(14)
         self.keep_staging_cb = QCheckBox('Keep extracted game staging cache (~11 GB) for fast asset-only repacks')
         self.keep_staging_cb.setChecked(bool(self.settings.get('keep_staging_cache', False)))
-        self.skip_apt_cb = QCheckBox('Skip apt')
-        self.skip_apt_cb.setChecked(bool(self.settings.get('skip_system_packages', True)))
         adv_row3.addWidget(self.keep_staging_cb)
-        adv_row3.addWidget(self.skip_apt_cb)
         adv_row3.addStretch()
         adv.addLayout(adv_row3)
 
@@ -278,9 +270,7 @@ class UpdaterTab(QWidget):
             'saved_rb4_pkg': str(self.pkg_info.path) if self.pkg_info else '',
             'saved_deluxe_source': str(self.deluxe_path) if self.deluxe_path else '',
             'profile_id': self.current_profile(),
-            'wsl_distro': self.distro_edit.text().strip(),
             'last_packager': self.packager_edit.text().strip(),
-            'skip_system_packages': self.skip_apt_cb.isChecked(),
             'keep_staging_cache': self.keep_staging_cb.isChecked(),
             'replace_existing_pkg': self.replace_cb.isChecked() if self.replace_cb.isEnabled() else False,
             'standalone_app': self.standalone_app_cb.isChecked(),
@@ -534,8 +524,6 @@ class UpdaterTab(QWidget):
         pkg_info = self.pkg_info
         deluxe_path = self.deluxe_path
         packager = Path(self.packager_edit.text().strip())
-        distro = self.distro_edit.text().strip() or None
-        skip_apt = self.skip_apt_cb.isChecked()
         keep_cache = self.keep_staging_cb.isChecked()
         standalone_app = self.standalone_app_cb.isChecked()
         allow_sfo_mismatch = self.allow_sfo_mismatch_cb.isChecked()
@@ -546,8 +534,6 @@ class UpdaterTab(QWidget):
                 pkg_info=pkg_info,
                 deluxe_path=deluxe_path,
                 packager_path=packager,
-                distro=distro,
-                skip_system_packages=skip_apt,
                 keep_staging_cache=keep_cache,
                 replace_in_place=replace,
                 standalone_app=standalone_app,

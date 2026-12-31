@@ -71,8 +71,8 @@ class NativeWindowsPkgToolTests(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0)
                 return help_output
 
-            with patch('rb4builder.setup.run', side_effect=fake_run), \
-                 patch('rb4builder.setup.wsl', side_effect=AssertionError('wsl must not be called for PkgTool')):
+            self.assertFalse(hasattr(setup_mod, 'wsl'))
+            with patch('rb4builder.setup.run', side_effect=fake_run):
                 exe = setup_mod.build_pkgtool_native(
                     library=lib_dir,
                     output=out_dir,

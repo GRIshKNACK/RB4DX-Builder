@@ -137,8 +137,8 @@ def _stream_subprocess(args, *, cwd=ROOT, env=None, log_cb=None, step_cb=None, c
     return '\n'.join(captured)
 
 
-def build_cli_command(*, mode, pair, deluxe_path, packager_path, distro=None,
-                      skip_system_packages=True, allow_unverified_output=True,
+def build_cli_command(*, mode, pair, deluxe_path, packager_path,
+                      allow_unverified_output=True,
                       standalone_app=None, allow_sfo_mismatch=False,
                       keep_redundant_files=False):
     """Construct the exact builder.py CLI invocation for verified RB4DX modes."""
@@ -147,10 +147,6 @@ def build_cli_command(*, mode, pair, deluxe_path, packager_path, distro=None,
         '--deluxe', str(deluxe_path),
         '--packager', str(packager_path),
     ]
-    if distro and str(distro).strip():
-        cmd.extend(['--distro', str(distro).strip()])
-    if skip_system_packages:
-        cmd.append('--skip-system-packages')
     if allow_unverified_output:
         cmd.append('--allow-unverified-output-eboot')
 
@@ -252,7 +248,7 @@ def _find_fast_repack_cache(pkg_sha, plugin_commit):
     return None
 
 
-def run_fast_nightly_repack(*, pkg_info, deluxe_path, packager_path, distro=None,
+def run_fast_nightly_repack(*, pkg_info, deluxe_path, packager_path,
                             log_cb=None, step_cb=None, cancel_check=None):
     """Swap only RB4DX/ps4/ assets on a cached compiled+extracted work tree, then repack & verify."""
     def log(msg):
@@ -301,7 +297,7 @@ def run_fast_nightly_repack(*, pkg_info, deluxe_path, packager_path, distro=None
         step_cb(3, 5, 'Updating GP4 project & PlayGo layout...')
     fix_playgo = _load_core_module('gui_fix_playgo', 'core/static/fix_playgo.py')
     gp4 = work / 'staging/RB4DX-static.gp4'
-    env = _native_env(distro)
+    env = environment()
     _stream_subprocess(
         [packager_path, 'gp4_proj_create', '--volume_type', 'pkg_ps4_app',
          '--content_id', profile()['content_id'], '--passcode', '0' * 32,
@@ -325,7 +321,7 @@ def run_fast_nightly_repack(*, pkg_info, deluxe_path, packager_path, distro=None
     state = read_json(work / 'build-state.json')
     state['inputs']['deluxe'] = selection
     write_json(work / 'build-state.json', state)
-    dest = resume_packaging(work, distro=distro)
+    dest = resume_packaging(work)
     if step_cb:
         step_cb(5, 5, 'Fast Nightly Repack complete.')
     log(f'Fast Nightly Repack published: {dest}')
@@ -339,15 +335,7 @@ def _require_native_pkgtool(exe=None):
     return binary
 
 
-def _native_env(distro=None):
-    env = os.environ.copy()
-    env['PYTHONUTF8'] = '1'
-    if distro and str(distro).strip():
-        env['RB4DX_WSL_DISTRO'] = str(distro).strip()
-    return env
-
-
-def run_universal_merge(*, base_pkg, update_pkg, packager_path, distro=None,
+def run_universal_merge(*, base_pkg, update_pkg, packager_path,
                         log_cb=None, step_cb=None, cancel_check=None):
     """Merge ANY valid PS4 Base (gd) + Update (gp) fPKG pair into a standalone pkg_ps4_app."""
     def log(msg):
@@ -376,7 +364,7 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path, distro=None,
     for d in (stage, upd_tmp, archive_meta, pkg_tmp, out_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    env = _native_env(distro)
+    env = environment()
 
     if step_cb:
         step_cb(1, 6, f'Extracting Base PKG ({base_pkg.path.name})...')
@@ -494,8 +482,8 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path, distro=None,
     return dest
 
 
-def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
-                     skip_system_packages=True, fast_nightly_repack=False,
+def run_builder_task(*, mode, pkgs, deluxe_path, packager_path,
+                     fast_nightly_repack=False,
                      standalone_app=None, allow_sfo_mismatch=False,
                      keep_redundant_files=False,
                      log_cb=None, step_cb=None, cancel_check=None):
@@ -511,13 +499,10 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
             base_pkg=pair.base_pkg,
             update_pkg=pair.update_pkg,
             packager_path=packager_path,
-            distro=distro,
             log_cb=log_cb,
             step_cb=step_cb,
             cancel_check=cancel_check,
         )
-
-    resolved_distro = (str(distro).strip() if distro else None)
 
     if not deluxe_path or not Path(deluxe_path).exists():
         raise RuntimeError('Select or download a RB4DX Deluxe ZIP / folder first.')
@@ -529,7 +514,6 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
             pkg_info=source_pkg,
             deluxe_path=deluxe_path,
             packager_path=packager_path,
-            distro=resolved_distro,
             log_cb=log_cb,
             step_cb=step_cb,
             cancel_check=cancel_check,
@@ -548,7 +532,6 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
                 base_pkg=pair.base_pkg,
                 update_pkg=pair.update_pkg,
                 packager_path=packager_path,
-                distro=resolved_distro,
                 log_cb=log_cb,
                 step_cb=step_cb,
                 cancel_check=cancel_check,
@@ -562,8 +545,6 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
             pair=pair,
             deluxe_path=deluxe_path,
             packager_path=packager_path,
-            distro=resolved_distro,
-            skip_system_packages=skip_system_packages,
             allow_unverified_output=True,
             standalone_app=standalone_app,
             allow_sfo_mismatch=allow_sfo_mismatch,
@@ -572,7 +553,7 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
         if log_cb:
             log_cb('Running CLI: ' + ' '.join(cmd))
         out = _stream_subprocess(
-            cmd, cwd=ROOT, env=_native_env(resolved_distro),
+            cmd, cwd=ROOT, env=environment(),
             log_cb=log_cb, step_cb=step_cb, cancel_check=cancel_check,
         )
         # Extract published destination from CLI output or .work/latest.json
@@ -614,7 +595,7 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
             shutil.rmtree(temp_merged_dir, ignore_errors=True)
 
 
-def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path, distro=None,
+def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
                                  keep_staging_cache=False, replace_in_place=False,
                                  log_cb=None, step_cb=None, cancel_check=None):
     """Asset-only Nightly repack on an already-built RB4DX standalone PKG (skips eboot.bin recompile)."""
@@ -643,7 +624,7 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path, distro
     out_dir = work / 'out'
     for d in (stage, assets_dir, archive_meta, pkg_tmp, out_dir):
         d.mkdir(parents=True, exist_ok=True)
-    env = _native_env(distro)
+    env = environment()
 
     try:
         if step_cb:
@@ -751,8 +732,8 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path, distro
         shutil.rmtree(work, ignore_errors=True)
 
 
-def run_rb4dx_updater_task(*, pkg_info, deluxe_path, packager_path, distro=None,
-                           skip_system_packages=True, keep_staging_cache=False,
+def run_rb4dx_updater_task(*, pkg_info, deluxe_path, packager_path,
+                           keep_staging_cache=False,
                            replace_in_place=False, standalone_app=True,
                            allow_sfo_mismatch=False, keep_redundant_files=False,
                            log_cb=None, step_cb=None, cancel_check=None):
@@ -767,7 +748,6 @@ def run_rb4dx_updater_task(*, pkg_info, deluxe_path, packager_path, distro=None,
             pkg_info=pkg_info,
             deluxe_path=deluxe_path,
             packager_path=packager_path,
-            distro=distro,
             keep_staging_cache=keep_staging_cache,
             replace_in_place=replace_in_place,
             log_cb=log_cb,
@@ -783,8 +763,6 @@ def run_rb4dx_updater_task(*, pkg_info, deluxe_path, packager_path, distro=None,
         pkgs=[pkg_info],
         deluxe_path=deluxe_path,
         packager_path=packager_path,
-        distro=distro,
-        skip_system_packages=skip_system_packages,
         fast_nightly_repack=keep_staging_cache,
         standalone_app=standalone_app,
         allow_sfo_mismatch=allow_sfo_mismatch,

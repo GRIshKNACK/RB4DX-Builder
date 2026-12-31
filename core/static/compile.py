@@ -1,4 +1,4 @@
-"""Native Windows Python port of compile.sh using portable LLVM 18.1.8 (clang.exe + ld.lld.exe)."""
+"""Native Windows compiler driver using portable LLVM 18.1.8 (clang.exe + ld.lld.exe)."""
 from pathlib import Path
 import json
 import os

@@ -158,7 +158,6 @@ class DlcMergerTab(QWidget):
             return
 
         packager = self.settings.get('last_packager', str(ROOT / 'inputs/tools/orbis-pub-cmd.exe'))
-        distro = self.settings.get('wsl_distro', 'Ubuntu-24.04')
         self.log_message.emit(f'Scanning {len(pkg_files)} DLC PKG(s)...')
 
         def _task(log_cb=None, progress_cb=None, cancel_check=None):
@@ -166,7 +165,7 @@ class DlcMergerTab(QWidget):
             for idx, fp in enumerate(pkg_files, 1):
                 if cancel_check and cancel_check():
                     break
-                found.append(inspect_dlc_pkg(fp, packager=packager, distro=distro))
+                found.append(inspect_dlc_pkg(fp, packager=packager))
                 if progress_cb:
                     progress_cb(idx, len(pkg_files), f'Scanned {fp.name}')
             return found
@@ -285,7 +284,6 @@ class DlcMergerTab(QWidget):
         self.busy_changed.emit(True)
 
         packager = self.settings.get('last_packager', str(ROOT / 'inputs/tools/orbis-pub-cmd.exe'))
-        distro = self.settings.get('wsl_distro', 'Ubuntu-24.04')
         title = self.title_edit.text().strip() or 'RB4DX Merged DLC Pack'
         split_gib = self.split_spin.value()
 
@@ -296,7 +294,6 @@ class DlcMergerTab(QWidget):
                 pack_title=title,
                 max_split_gib=split_gib,
                 packager=packager,
-                distro=distro,
                 log_cb=log_cb,
                 progress_cb=progress_cb,
                 cancel_check=cancel_check,

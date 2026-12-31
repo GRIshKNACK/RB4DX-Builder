@@ -295,7 +295,7 @@ def build_ac_sfo_bytes(content_id, title_id, title, version='01.00'):
     return bytes(header + index_table + key_table + val_table)
 
 
-def _list_pkg_files(pkg_path, packager=None, distro='Ubuntu-24.04'):
+def _list_pkg_files(pkg_path, packager=None):
     """List internal PFS file paths of a PS4 PKG via orbis-pub-cmd.exe; reports passcode / nodata flags."""
     pkg_path = Path(pkg_path).resolve()
     packager_path = Path(packager).resolve() if packager else (ROOT / 'inputs/tools/orbis-pub-cmd.exe')
@@ -321,7 +321,7 @@ def _list_pkg_files(pkg_path, packager=None, distro='Ubuntu-24.04'):
     return [], passcode_error, is_nodata
 
 
-def inspect_dlc_pkg(pkg_path, packager=None, distro='Ubuntu-24.04'):
+def inspect_dlc_pkg(pkg_path, packager=None):
     """Inspect a PS4 addcont PKG's header, param.sfo, and internal song files."""
     pkg_path = Path(pkg_path).resolve()
     if not pkg_path.is_file():
@@ -331,7 +331,7 @@ def inspect_dlc_pkg(pkg_path, packager=None, distro='Ubuntu-24.04'):
     if sfo is None:
         return DlcPkgItem(path=pkg_path, size=size, keep=False, error='Not a valid PS4 PKG or unreadable param.sfo')
     container = read_pkg_container_info(pkg_path)
-    files, passcode_error, list_nodata = _list_pkg_files(pkg_path, packager=packager, distro=distro)
+    files, passcode_error, list_nodata = _list_pkg_files(pkg_path, packager=packager)
     return classify_dlc_entries(
         sfo, files, size, path=pkg_path,
         has_pfs_data=container.get('has_pfs_data'),
@@ -377,7 +377,7 @@ def _write_ac_gp4(gp4_path, content_id, stage_dir):
 
 
 def build_dlc_merged_pkgs(items, *, content_id_base, pack_title, max_split_gib=20,
-                          packager=None, distro='Ubuntu-24.04', output_root=None,
+                          packager=None, output_root=None,
                           log_cb=None, progress_cb=None, cancel_check=None):
     """Extract kept song DLC PKGs and package them into verified pkg_ps4_ac_data PKG(s)."""
     def log(msg):

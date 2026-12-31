@@ -333,7 +333,7 @@ class BasePkgOverridePreflightTests(unittest.TestCase):
                     identity=f'20261230T000000Z-{title_id.lower()}',
                     evidence=evidence,
                     selection=evidence['deluxe'],
-                    tool_versions={'distro': 'Ubuntu-24.04'},
+                    tool_versions={'mode': 'native-windows'},
                     source_hashes={'builder.py': 'b' * 64},
                     compiled={'output_sha256': 'c' * 64},
                     verification={'path': 'ignored', 'sha256': 'd' * 64},
@@ -1205,7 +1205,7 @@ class BuildReportAndCliTests(unittest.TestCase):
                 '--allow-plugin-prx-sha256', prx_digest, '--allow-eboot-sha256', eboot_digest,
                 '--allow-unverified-output-eboot', '--allow-sfo-mismatch', '--keep-redundant-files',
                 '--standalone-app', '--reuse-work', '.work/prev',
-                '--distro', 'Ubuntu-24.04', '--compile-only',
+                '--compile-only',
             ])
         mock_resolve.assert_called_once_with(None, None, None, None, standalone_app=True)
         mock_preflight.assert_called_once_with(
@@ -1216,9 +1216,9 @@ class BuildReportAndCliTests(unittest.TestCase):
             allow_sfo_mismatch=True,
             standalone_app=True,
         )
-        mock_install.assert_called_once_with('Ubuntu-24.04', False)
+        mock_install.assert_called_once_with()
         mock_build.assert_called_once_with(
-            fake_values, fake_evidence, 'Ubuntu-24.04', True,
+            fake_values, fake_evidence, compile_only=True,
             allow_plugin_prx_sha256=prx_digest,
             allow_eboot_sha256=eboot_digest,
             allow_unverified_output_eboot=True,
@@ -1286,65 +1286,7 @@ class BuildReportAndCliTests(unittest.TestCase):
         self.assertIn('if (!is_stream_fd(fd)) return -1;', fs_src)
 
 
-class WslAndFriendlyErrorTests(unittest.TestCase):
-    def test_wsl_distro_auto_detection_utf16le_priority_and_missing_hint(self):
-        import subprocess
-        from rb4builder import setup as setup_mod
-
-        # UTF-16LE with BOM + null bytes + CRLF + non-Ubuntu distros -> prefers Ubuntu-24.04
-        raw_utf16 = ('docker-desktop\r\nUbuntu\r\nUbuntu-22.04\r\nUbuntu-24.04\r\n').encode('utf-16-le')
-        self.assertEqual(
-            setup_mod.parse_wsl_distro_list(b'\xff\xfe' + raw_utf16),
-            ['docker-desktop', 'Ubuntu', 'Ubuntu-22.04', 'Ubuntu-24.04'],
-        )
-        self.assertEqual(
-            setup_mod.parse_wsl_distro_list(raw_utf16),
-            ['docker-desktop', 'Ubuntu', 'Ubuntu-22.04', 'Ubuntu-24.04'],
-        )
-        self.assertEqual(
-            setup_mod.select_ubuntu_distro(['docker-desktop', 'Ubuntu', 'Ubuntu-22.04', 'Ubuntu-24.04']),
-            'Ubuntu-24.04',
-        )
-        self.assertEqual(
-            setup_mod.select_ubuntu_distro(['Debian', 'Ubuntu', 'Ubuntu-22.04']),
-            'Ubuntu-22.04',
-        )
-        self.assertEqual(
-            setup_mod.select_ubuntu_distro(['Debian', 'Ubuntu']),
-            'Ubuntu',
-        )
-        self.assertEqual(
-            setup_mod.select_ubuntu_distro(['Debian', 'Ubuntu-20.04']),
-            'Ubuntu-20.04',
-        )
-
-        # No distros installed -> clear hint with wsl --install -d Ubuntu-24.04
-        with self.assertRaisesRegex(RuntimeError, r'wsl --install -d Ubuntu-24\.04'):
-            setup_mod.select_ubuntu_distro([])
-
-        # Non-Ubuntu only -> clear hint
-        with self.assertRaisesRegex(RuntimeError, r'wsl --install -d Ubuntu-24\.04'):
-            setup_mod.select_ubuntu_distro(['Debian', 'Alpine'])
-
-        # detect_wsl_distro parses subprocess UTF-16LE output cleanly
-        fake_proc = subprocess.CompletedProcess(['wsl', '-l', '-q'], 0, stdout=raw_utf16, stderr=b'')
-        with patch('rb4builder.setup.subprocess.run', return_value=fake_proc):
-            self.assertEqual(setup_mod.detect_wsl_distro(), 'Ubuntu-24.04')
-            self.assertEqual(setup_mod.resolve_wsl_distro(None), 'Ubuntu-24.04')
-            self.assertEqual(setup_mod.resolve_wsl_distro('  '), 'Ubuntu-24.04')
-            self.assertEqual(setup_mod.resolve_wsl_distro('Ubuntu-Custom'), 'Ubuntu-Custom')
-
-        # Empty / failing wsl -l -q raises clear install hint
-        empty_proc = subprocess.CompletedProcess(['wsl', '-l', '-q'], 1, stdout=b'', stderr=b'')
-        with patch('rb4builder.setup.subprocess.run', return_value=empty_proc):
-            with self.assertRaisesRegex(RuntimeError, r'wsl --install -d Ubuntu-24\.04'):
-                setup_mod.detect_wsl_distro()
-
-        # Missing wsl.exe raises clear install hint
-        with patch('rb4builder.setup.subprocess.run', side_effect=FileNotFoundError('wsl')):
-            with self.assertRaisesRegex(RuntimeError, r'wsl --install -d Ubuntu-24\.04'):
-                setup_mod.detect_wsl_distro()
-
+class NativeWindowsAndFriendlyErrorTests(unittest.TestCase):
     def test_friendly_encrypted_pkg_error_formatting(self):
         for raw in (
             'System.Exception: fake key valid: False, zero passcode valid: False',
@@ -1361,10 +1303,15 @@ class WslAndFriendlyErrorTests(unittest.TestCase):
 
         self.assertIsNone(pipeline.format_pkgtool_error('Ordinary unrelated IO error'))
 
-    def test_builder_cli_defaults_distro_to_none_for_autodetect(self):
+    def test_builder_cli_runs_native_setup_and_rejects_removed_wsl_flags(self):
         with patch('rb4builder.setup.install') as mock_install:
             builder.main(['setup'])
-        mock_install.assert_called_once_with(None, False)
+        mock_install.assert_called_once_with()
+
+        with self.assertRaises(SystemExit):
+            builder.main(['setup', '--distro', 'Ubuntu-24.04'])
+        with self.assertRaises(SystemExit):
+            builder.main(['setup', '--skip-system-packages'])
 
 
 if __name__ == '__main__':

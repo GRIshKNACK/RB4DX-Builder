@@ -10,14 +10,9 @@ import urllib.request
 from .common import (
     CLANG_EXE, LLD_EXE, LLVM_DIR, LLVM_VERSION, LOCK, OO_SDK_DIR, OO_SDK_WIN_BIN_DIR,
     PKGTOOL_DIR, PKGTOOL_EXE, ROOT,
-    llvm_tool_path, pkgtool_command, read_json, run, sha256, wsl, write_json,
+    llvm_tool_path, pkgtool_command, read_json, run, sha256, write_json,
 )
 
-PREFERRED_UBUNTU_DISTROS = ('Ubuntu-24.04', 'Ubuntu-22.04', 'Ubuntu')
-WSL_INSTALL_HINT = (
-    'No Ubuntu WSL distribution is installed. Install Ubuntu 24.04 in an elevated PowerShell with:\n'
-    '  wsl --install -d Ubuntu-24.04'
-)
 DOTNET_INSTALL_HINT = (
     'Windows .NET 8+ SDK is required to build native PkgTool.Local.exe.\n'
     'Install the .NET 8 SDK on Windows with:\n'
@@ -226,68 +221,6 @@ def build_pkgtool_native(library=None, output=None, log=None, dotnet_version=Non
     return exe
 
 
-def parse_wsl_distro_list(raw):
-    """Parse `wsl -l -q` output (UTF-16LE with null bytes, UTF-8, or str) into clean distro names."""
-    if isinstance(raw, bytes):
-        if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
-            text = raw.decode('utf-16', errors='replace')
-        elif b'\x00' in raw:
-            text = raw.decode('utf-16-le', errors='replace')
-        else:
-            text = raw.decode('utf-8', errors='replace')
-    else:
-        text = str(raw or '')
-    text = text.replace('\x00', '').lstrip('\ufeff')
-    return [line.strip() for line in text.splitlines() if line.strip()]
-
-
-def select_ubuntu_distro(distros):
-    """Pick the best installed Ubuntu WSL distro, preferring Ubuntu-24.04 / Ubuntu-22.04 / Ubuntu."""
-    cleaned = [name.strip() for name in (distros or []) if str(name).strip()]
-    if not cleaned:
-        raise RuntimeError(WSL_INSTALL_HINT)
-    by_lower = {name.lower(): name for name in cleaned}
-    for preferred in PREFERRED_UBUNTU_DISTROS:
-        match = by_lower.get(preferred.lower())
-        if match:
-            return match
-    for name in cleaned:
-        if name.lower().startswith('ubuntu'):
-            return name
-    raise RuntimeError(
-        f'No Ubuntu WSL distribution found (installed: {", ".join(cleaned)}).\n'
-        'Install Ubuntu 24.04 with:\n'
-        '  wsl --install -d Ubuntu-24.04\n'
-        'or pass --distro <name> explicitly.'
-    )
-
-
-def detect_wsl_distro():
-    """Run `wsl -l -q` and automatically select the preferred installed Ubuntu distro."""
-    options = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE}
-    if os.name == 'nt':
-        options['creationflags'] = subprocess.CREATE_NO_WINDOW
-    try:
-        result = subprocess.run(['wsl', '-l', '-q'], **options)
-    except FileNotFoundError as exc:
-        raise RuntimeError(
-            'WSL (wsl.exe) is not installed or not on PATH.\n'
-            'Install Ubuntu 24.04 in an elevated PowerShell with:\n'
-            '  wsl --install -d Ubuntu-24.04'
-        ) from exc
-    distros = parse_wsl_distro_list(result.stdout or b'')
-    if result.returncode != 0 and not distros:
-        raise RuntimeError(WSL_INSTALL_HINT)
-    return select_ubuntu_distro(distros)
-
-
-def resolve_wsl_distro(distro=None):
-    """Return an explicit WSL distro name if provided, otherwise auto-detect an installed Ubuntu distro."""
-    if distro is not None and str(distro).strip():
-        return str(distro).strip()
-    return detect_wsl_distro()
-
-
 def checkout(name, source):
     target = ROOT / '.cache' / name
     if not (target / '.git').exists():
@@ -368,7 +301,7 @@ def sysroot(spec):
     return destination
 
 
-def install(distro=None, skip_system_packages=False):
+def install():
     if os.name != 'nt':
         raise RuntimeError('This version of the builder runs natively on Windows.')
     if sys.version_info < (3, 11):

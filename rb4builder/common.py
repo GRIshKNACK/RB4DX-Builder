@@ -77,22 +77,12 @@ def run(args, *, cwd=ROOT, capture=False, log=None, env=None, interactive=False)
     return result.stdout.decode('utf-8', errors='replace').strip() if capture else result
 
 
-def wsl(distro, *args, cwd=ROOT, capture=False, log=None, interactive=False):
-    return run(['wsl', '-d', distro, '--cd', str(cwd), '--exec', *args],
-               capture=capture, log=log, interactive=interactive)
-
-
-def linux_path(path, distro):
-    # Pass paths as arguments, including spaces and brackets; never interpolate shell text.
-    return wsl(distro, 'wslpath', '-a', '-u', str(Path(path).resolve()), capture=True)
-
-
 def profile():
     return read_json(PROFILE)
 
 
-def environment(distro):
+def environment():
     result = os.environ.copy()
-    result['RB4DX_WSL_DISTRO'] = distro
     result['PYTHONUTF8'] = '1'
+    result['RB4DX_LLVM_DIR'] = str(LLVM_DIR)
     return result

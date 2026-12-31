@@ -307,8 +307,6 @@ class GameMergerTab(QWidget):
         self.busy_changed.emit(True)
 
         packager = Path(self.settings.get('last_packager', str(ROOT / 'inputs/tools/orbis-pub-cmd.exe')))
-        distro = self.settings.get('wsl_distro', '').strip() or None
-        skip_apt = bool(self.settings.get('skip_system_packages', True))
         standalone_app = self.standalone_app_cb.isChecked() if apply_dx else None
         allow_sfo_mismatch = self.allow_sfo_mismatch_cb.isChecked() if apply_dx else False
         keep_redundant_files = self.keep_redundant_files_cb.isChecked() if apply_dx else False
@@ -319,8 +317,6 @@ class GameMergerTab(QWidget):
                 pkgs=self._active_pkgs(),
                 deluxe_path=self.deluxe_path if apply_dx else None,
                 packager_path=packager,
-                distro=distro,
-                skip_system_packages=skip_apt,
                 fast_nightly_repack=False,
                 standalone_app=standalone_app,
                 allow_sfo_mismatch=allow_sfo_mismatch,

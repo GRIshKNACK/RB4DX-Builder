@@ -1,8 +1,5 @@
 ﻿[CmdletBinding()]
-param(
-    [string]$Distro = '',
-    [switch]$SkipSystemPackages
-)
+param()
 $ErrorActionPreference = 'Stop'
 $env:PYTHONUTF8 = '1'
 $env:PYTHONDONTWRITEBYTECODE = '1'
@@ -11,8 +8,12 @@ Set-Location -LiteralPath $projectRoot
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     throw 'Install Git for Windows and reopen PowerShell.'
 }
-if (-not (Get-Command wsl -ErrorAction SilentlyContinue)) {
-    throw 'Install Ubuntu WSL first. See the README; Windows may require a restart.'
+if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+    throw "Windows .NET 8+ SDK is required. Install it with:`n  winget install Microsoft.DotNet.SDK.8`nand reopen PowerShell."
+}
+$dotnetVersion = (& dotnet --version 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or $dotnetVersion -notmatch '^(\d+)\.' -or [int]$Matches[1] -lt 8) {
+    throw "Windows .NET 8+ SDK is required (found: '$dotnetVersion'). Install it with:`n  winget install Microsoft.DotNet.SDK.8`nand reopen PowerShell."
 }
 $launcher = Get-Command py -ErrorAction SilentlyContinue
 if ($launcher) {
@@ -40,8 +41,5 @@ if (Test-Path -LiteralPath $guiRequirements) {
     & $venvPython -m pip install --disable-pip-version-check -r $guiRequirements
     if ($LASTEXITCODE -ne 0) { throw 'Failed to install GUI Python dependencies.' }
 }
-$setupArguments = @((Join-Path $projectRoot 'builder.py'), 'setup')
-if ($Distro) { $setupArguments += @('--distro', $Distro) }
-if ($SkipSystemPackages) { $setupArguments += '--skip-system-packages' }
-& $venvPython @setupArguments
+& $venvPython (Join-Path $projectRoot 'builder.py') setup
 if ($LASTEXITCODE -ne 0) { throw 'Tool setup failed. Review the message above.' }

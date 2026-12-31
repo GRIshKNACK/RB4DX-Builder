@@ -189,7 +189,7 @@ def make_build_report(identity, evidence, selection, tool_versions, source_hashe
                       prof=None, lock_sha256=None):
     prof = prof if prof is not None else profile()
     package_mode = evidence.get('package_mode', verification.get('package_mode', 'patch'))
-    report = {'builder_version': '0.1.0', 'id': identity, 'package_mode': package_mode, 'inputs': evidence,
+    report = {'builder_version': '0.2.0', 'id': identity, 'package_mode': package_mode, 'inputs': evidence,
               'deluxe': selection, 'compiled_plugin_commit': prof['plugin_commit'],
               'dependency_lock_sha256': lock_sha256 if lock_sha256 is not None else sha256(LOCK),
               'tools': tool_versions,
@@ -267,7 +267,7 @@ def make_build_report(identity, evidence, selection, tool_versions, source_hashe
     return report
 
 
-def build(values, evidence, distro=None, compile_only=False, *,
+def build(values, evidence, compile_only=False, *,
           allow_plugin_prx_sha256=None, allow_eboot_sha256=None,
           allow_unverified_output_eboot=False, keep_redundant_files=False,
           standalone_app=False, reuse_work=None):
@@ -283,8 +283,7 @@ def build(values, evidence, distro=None, compile_only=False, *,
     source_hashes = source_inventory()
     assemble_workspace(work)
     write_json(work / 'source-snapshot.json', source_hashes)
-    env = environment(distro or '')
-    env['RB4DX_LLVM_DIR'] = str(LLVM_DIR)
+    env = environment()
     resolved_eboot_override = (
         _parse_sha256_override(allow_eboot_sha256, '--allow-eboot-sha256')
         if allow_eboot_sha256 is not None
@@ -490,7 +489,7 @@ def build(values, evidence, distro=None, compile_only=False, *,
         raise
 
 
-def resume_packaging(work_dir, distro=None):
+def resume_packaging(work_dir):
     """Resume Steps 6-8 (package, restore npbind, verify, publish to dist/) on an already-staged work folder."""
     work = Path(work_dir).resolve()
     if not work.is_dir():
@@ -502,7 +501,7 @@ def resume_packaging(work_dir, distro=None):
     selection = read_json(work / 'deluxe-selection.json')
     compiled = read_json(work / 'static/build-report.json')
     source_hashes = read_json(work / 'source-snapshot.json')
-    env = environment(distro or '')
+    env = environment()
 
     def step(label, action):
         print('\n' + label, flush=True)

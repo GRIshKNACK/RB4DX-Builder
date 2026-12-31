@@ -76,8 +76,8 @@ class NativeWindowsCompileAndVerifyFsTests(unittest.TestCase):
                     return 'LLD 18.1.8 (compatible with GNU linkers)'
                 raise AssertionError(f'Unexpected command: {args}')
 
-            with patch('rb4builder.setup.run', side_effect=fake_run), \
-                 patch('rb4builder.setup.wsl', side_effect=AssertionError('wsl must not be called')):
+            self.assertFalse(hasattr(setup_mod, 'wsl'))
+            with patch('rb4builder.setup.run', side_effect=fake_run):
                 versions = setup_mod.setup_llvm(spec, cache_dir=cache_dir, destination=dest_dir)
 
             self.assertIn('18.1.8', versions['clang'])
@@ -195,19 +195,49 @@ class NativeWindowsCompileAndVerifyFsTests(unittest.TestCase):
             self.assertEqual(link_kw['cwd'], str(work))
             mock_exec.assert_called_once()
 
-    def test_all_core_static_scripts_have_zero_wsl_calls(self):
-        for rel in (
-            'core/static/build.py',
-            'core/static/compile.py',
-            'core/static/verify_fs.py',
-            'core/static/recover_original.py',
-            'core/static/restore_npbind.py',
-            'core/static/verify_package.py',
-        ):
-            src = (common.ROOT / rel).read_text(encoding='utf-8')
-            self.assertNotIn("'wsl'", src, f'{rel} still invokes wsl')
-            self.assertNotIn('"wsl"', src, f'{rel} still invokes wsl')
-            self.assertNotIn('RB4DX_WSL_DISTRO', src, f'{rel} still references RB4DX_WSL_DISTRO')
+    def test_zero_wsl_or_distro_references_across_runtime_code_and_scripts(self):
+        self.assertFalse((common.ROOT / 'core/static/compile.sh').exists())
+        self.assertFalse(hasattr(common, 'wsl'))
+        self.assertFalse(hasattr(common, 'linux_path'))
+        self.assertFalse(hasattr(setup_mod, 'detect_wsl_distro'))
+        self.assertFalse(hasattr(setup_mod, 'resolve_wsl_distro'))
+
+        runtime_files = [
+            *sorted((common.ROOT / 'rb4builder').rglob('*.py')),
+            *sorted((common.ROOT / 'core').rglob('*.py')),
+            common.ROOT / 'builder.py',
+            common.ROOT / 'gui.py',
+            common.ROOT / 'install.ps1',
+            common.ROOT / 'build.ps1',
+            common.ROOT / 'launch-gui.ps1',
+        ]
+        forbidden_tokens = (
+            'wsl.exe',
+            'wslpath',
+            'linux_path',
+            'RB4DX_WSL_DISTRO',
+            '--distro',
+            '-Distro',
+            '--skip-system-packages',
+            'SkipSystemPackages',
+            'wsl_distro',
+            'compile.sh',
+            'Get-Command wsl',
+        )
+        for path in runtime_files:
+            if '__pycache__' in path.parts:
+                continue
+            src = path.read_text(encoding='utf-8')
+            for token in forbidden_tokens:
+                self.assertNotIn(token, src, f'{path.relative_to(common.ROOT)} still contains {token!r}')
+
+        workflow = common.ROOT / '.github/workflows/release-windows.yml'
+        self.assertTrue(workflow.is_file())
+        wf_text = workflow.read_text(encoding='utf-8')
+        self.assertIn('windows-latest', wf_text)
+        self.assertIn('pyinstaller', wf_text.lower())
+        self.assertIn("tags:\n      - 'v*'", wf_text)
+        self.assertIn('workflow_dispatch', wf_text)
 
 
 if __name__ == '__main__':

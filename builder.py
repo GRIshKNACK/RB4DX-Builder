@@ -32,16 +32,13 @@ def main(argv=None):
                         help='Build a standalone full-app pkg_ps4_app PKG from a merged gd/02.21 input instead of pkg_ps4_patch')
     parser.add_argument('--reuse-work', metavar='DIR',
                         help='Reuse verified compiled eboot.bin and staged Deluxe assets from a prior .work folder')
-    parser.add_argument('--distro', default=None,
-                        help='WSL Ubuntu distribution name (auto-detected via wsl -l -q if omitted)')
-    parser.add_argument('--skip-system-packages', action='store_true', help='Skip apt; requires tools to be preinstalled')
     parser.add_argument('--compile-only', action='store_true', help='Compile and statically audit eboot.bin without building a PKG')
     args = parser.parse_args(argv)
     if sys.version_info < (3, 11):
         parser.error('Python 3.11 or later is required.')
     if args.command == 'setup':
         from rb4builder.setup import install
-        install(args.distro, args.skip_system_packages)
+        install()
         return
     from rb4builder.inputs import preflight, resolve_inputs
     values = resolve_inputs(args.base, args.update, args.deluxe, args.packager,
@@ -59,10 +56,10 @@ def main(argv=None):
         print('Inputs are compatible with the selected profile. Nothing was compiled or installed.')
         return
     from rb4builder.setup import install
-    install(args.distro, args.skip_system_packages)
+    install()
     from rb4builder.pipeline import build
     build(
-        values, evidence, args.distro, args.compile_only,
+        values, evidence, compile_only=args.compile_only,
         allow_plugin_prx_sha256=args.allow_plugin_prx_sha256,
         allow_eboot_sha256=args.allow_eboot_sha256,
         allow_unverified_output_eboot=args.allow_unverified_output_eboot,

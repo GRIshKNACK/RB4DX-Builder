@@ -12,8 +12,6 @@ DEFAULTS = {
     'last_deluxe_dir': str(ROOT / 'inputs'),
     'last_dlc_dir': str(ROOT / 'inputs'),
     'last_packager': str(ROOT / 'inputs/tools/orbis-pub-cmd.exe'),
-    'wsl_distro': '',
-    'skip_system_packages': True,
     'keep_staging_cache': False,
     'replace_existing_pkg': False,
     'apply_rb4dx_on_merge': False,

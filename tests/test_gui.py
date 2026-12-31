@@ -232,19 +232,21 @@ class GuiInspectorTests(unittest.TestCase):
         pair_single = classify_game_pkgs([remaster])
         cmd_single = build_cli_command(
             mode='rb4dx_standalone', pair=pair_single, deluxe_path=dx_dir,
-            packager_path=packager, distro='Ubuntu-24.04',
+            packager_path=packager,
         )
         self.assertIn('--standalone-app', cmd_single)
         self.assertNotIn('--base', cmd_single)
         self.assertIn('--update', cmd_single)
         self.assertEqual(cmd_single[cmd_single.index('--update') + 1], str(remaster.path))
         self.assertIn('--allow-update-sha256', cmd_single)
+        self.assertNotIn('--distro', cmd_single)
+        self.assertNotIn('--skip-system-packages', cmd_single)
 
         # CLI Combination 2: gd v01.00 Base + gp v02.21 Update in Patch mode
         pair_patch = classify_game_pkgs([base, gp_upd])
         cmd_patch = build_cli_command(
             mode='rb4dx_patch', pair=pair_patch, deluxe_path=dx_dir,
-            packager_path=packager, distro='Ubuntu-24.04',
+            packager_path=packager,
         )
         self.assertNotIn('--standalone-app', cmd_patch)
         self.assertEqual(cmd_patch[cmd_patch.index('--base') + 1], str(base.path))
@@ -254,7 +256,7 @@ class GuiInspectorTests(unittest.TestCase):
         pair_remaster = classify_game_pkgs([base, remaster])
         cmd_rem_standalone = build_cli_command(
             mode='rb4dx_standalone', pair=pair_remaster, deluxe_path=dx_dir,
-            packager_path=packager, distro='Ubuntu-24.04',
+            packager_path=packager,
         )
         self.assertIn('--standalone-app', cmd_rem_standalone)
         self.assertEqual(cmd_rem_standalone[cmd_rem_standalone.index('--base') + 1], str(base.path))
@@ -262,19 +264,20 @@ class GuiInspectorTests(unittest.TestCase):
 
         cmd_rem_patch = build_cli_command(
             mode='rb4dx_patch', pair=pair_remaster, deluxe_path=dx_dir,
-            packager_path=packager, distro='Ubuntu-24.04',
+            packager_path=packager,
         )
         self.assertIn('--allow-sfo-mismatch', cmd_rem_patch)
         self.assertEqual(cmd_rem_patch[cmd_rem_patch.index('--base') + 1], str(base.path))
         self.assertEqual(cmd_rem_patch[cmd_rem_patch.index('--update') + 1], str(remaster.path))
 
-        # Explicit GUI parity flags (--standalone-app, --allow-sfo-mismatch, --keep-redundant-files) and auto distro
+        # Explicit GUI parity flags (--standalone-app, --allow-sfo-mismatch, --keep-redundant-files) and zero WSL flags
         cmd_flags = build_cli_command(
             mode='rb4dx_patch', pair=pair_patch, deluxe_path=dx_dir,
-            packager_path=packager, distro=None,
+            packager_path=packager,
             standalone_app=True, allow_sfo_mismatch=True, keep_redundant_files=True,
         )
         self.assertNotIn('--distro', cmd_flags)
+        self.assertNotIn('--skip-system-packages', cmd_flags)
         self.assertIn('--standalone-app', cmd_flags)
         self.assertIn('--allow-sfo-mismatch', cmd_flags)
         self.assertIn('--keep-redundant-files', cmd_flags)
@@ -335,12 +338,12 @@ class GuiInspectorTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'stock'):
             run_rb4dx_updater_task(
                 pkg_info=stock_info, deluxe_path=dx_zip, packager_path=self.tmp / 'orbis.exe',
-                distro='Ubuntu-24.04', replace_in_place=True,
+                replace_in_place=True,
             )
         with patch('rb4builder.gui.universal.run_patched_pkg_asset_repack', return_value=patched_dir) as mock_repack:
             res = run_rb4dx_updater_task(
                 pkg_info=patched_info, deluxe_path=dx_zip, packager_path=self.tmp / 'orbis.exe',
-                distro='Ubuntu-24.04', replace_in_place=True,
+                replace_in_place=True,
             )
             self.assertEqual(res, patched_dir)
             mock_repack.assert_called_once()
@@ -647,6 +650,8 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         self.assertFalse(DEFAULTS['log_drawer_open'])
         self.assertFalse(DEFAULTS['advanced_open'])
+        self.assertNotIn('wsl_distro', DEFAULTS)
+        self.assertNotIn('skip_system_packages', DEFAULTS)
         cfg_path = self.tmp / '.gui-settings.json'
         save_settings({'ps5_ip': '192.168.1.50', 'dlc_max_split_gib': 15}, path=cfg_path)
         loaded = load_settings(path=cfg_path)
@@ -666,6 +671,8 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
                 self.assertIn('--standalone-app', tab.standalone_app_cb.text())
                 self.assertIn('--allow-sfo-mismatch', tab.allow_sfo_mismatch_cb.text())
                 self.assertIn('--keep-redundant-files', tab.keep_redundant_files_cb.text())
+            self.assertFalse(hasattr(win.updater_tab, 'distro_edit'))
+            self.assertFalse(hasattr(win.updater_tab, 'skip_apt_cb'))
 
             errors = []
             warnings = []

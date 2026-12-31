@@ -1,8 +1,8 @@
 ![RB4DX PKGDX — Rock Band 4 Deluxe Package Builder Deluxe](docs/images/banner.png)
 
-# RB4DX PKGDX — Static PKG Builder
+# RB4DX PKGDX — Static PKG Builder (v0.2.0 Native Windows)
 
-Build a self-contained, firmware-independent **Rock Band 4 Deluxe** PS4/PS5 PKG locally from your own decrypted game dumps — either via the **PySide6 desktop GUI** or the **PowerShell / Python CLI**.
+Build a self-contained, firmware-independent **Rock Band 4 Deluxe** PS4/PS5 PKG locally on **pure native Windows** (no WSL 2 or Ubuntu required) from your own decrypted game dumps — either via the **PySide6 desktop GUI** or the **PowerShell / Python CLI**.
 
 The RB4DX plugin is compiled directly into `eboot.bin` as a **100% position-independent (PIE/GOT, ASLR-safe)** static payload with zero hardcoded PS5 firmware offsets, so no runtime PRX loader is required.
 
@@ -29,15 +29,16 @@ flowchart LR
 ## Prerequisites (Bring Your Own Files)
 
 ### System Requirements
-- **Windows 10 / 11 (64-bit)** with **Python 3.11+**, **Git for Windows**, and **WSL 2 Ubuntu**.
+- **Windows 10 / 11 (64-bit)** — **no WSL 2 or Ubuntu required**.
+- **Python 3.11+**, **Git for Windows**, and the **Windows .NET 8+ SDK**.
 - **60–80 GiB free NTFS disk space** for staging, verification, and PKG creation.
-- If you do not already have Ubuntu on WSL 2, run this once in an elevated PowerShell, reboot if prompted, and create your Linux username/password:
+- If you do not already have the .NET 8+ SDK installed on Windows, install it once from PowerShell and reopen your terminal:
 
 ```powershell
-wsl --install -d Ubuntu-24.04
+winget install Microsoft.DotNet.SDK.8
 ```
 
-The builder automatically detects your installed Ubuntu WSL distribution via `wsl -l -q` (preferring `Ubuntu-24.04`, `Ubuntu-22.04`, or `Ubuntu`), or you can override it with `-Distro <name>` / `--distro <name>`.
+`install.ps1` / `Install.bat` automatically downloads and SHA-256-verifies portable **Windows LLVM 18.1.8** (`clang.exe`, `ld.lld.exe`, `lld-link.exe`) and the **OpenOrbis Windows toolchain**, and publishes native Windows **`PkgTool.Local.exe`** (`win-x64`) into `.cache/tools/`.
 
 ### User-Supplied Input Files (`inputs/`)
 
@@ -62,12 +63,14 @@ RB4DX-Builder/
 | **Packager Tool** | User-supplied **Fake PKG Tools 3.87** (`orbis-pub-cmd.exe`, DLLs, and `ext/` folder kept together) | `inputs/tools/orbis-pub-cmd.exe` |
 
 > Drop-in user dumps do **not** need to match the reference SHA-256 hashes. Non-reference dump/PRX digests are recorded as explicit warnings in `build-report.json`, while structural PKG headers, Title IDs, SFO metadata, and all 19 ELF hook anchors + `SortStars` are strictly enforced.
+>
+> **Note on Native Windows LLVM 18.1.8 & Reference `eboot.bin` SHA-256**: Reproducible native Windows builds (`two_builds_identical: true`, full PIE/GOT static binary audit passing) compiled with portable LLVM 18.1.8 produce a deterministic `eboot.bin` SHA-256 that differs from the v0.1.x Ubuntu Clang 18.1.3 reference hash in `profiles/us-02.21-ps5-13.60.json`. That reference hash is intentionally left unchanged until the native Windows output is hardware-verified on PS5.
 
 ---
 
 ## Quickstart (One-Click Windows Launchers)
 
-1. **Double-click `Install.bat`** once — it creates `.venv`, installs Python + PySide6 GUI dependencies, configures Clang 18 / LLD 18 / .NET 8 inside your auto-detected Ubuntu WSL distro, and builds `PkgTool.Local.dll` from source.
+1. **Double-click `Install.bat`** once — it creates `.venv`, installs Python + PySide6 GUI dependencies, checks your Windows .NET 8+ SDK, downloads portable Windows LLVM 18.1.8 + OpenOrbis Windows tools, and publishes native Windows `PkgTool.Local.exe`.
 2. **Drop your input files into `inputs/`** (your decrypted FPKG(s), `RB4DX-PS4.zip`, and `inputs/tools/orbis-pub-cmd.exe`).
 3. **Double-click `Launch-GUI.bat`** to open the desktop app cleanly with no lingering console window.
 
@@ -86,7 +89,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\launch-gui.ps1
 ## GUI Overview
 
 ### 1. RB4DX Updater (Single Merged PKG Workflow)
-Drop your pre-merged Rock Band 4 v02.21 FPKG (stock or already RB4DX-patched) and a local `RB4DX-PS4.zip` — or click **Check for Updates** to fetch the latest GitHub nightly release. Expand **Advanced** to adjust profile, WSL distro (`Auto-detect Ubuntu` by default), staging cache, or CLI compatibility flags (`--standalone-app`, `--allow-sfo-mismatch`, `--keep-redundant-files`).
+Drop your pre-merged Rock Band 4 v02.21 FPKG (stock or already RB4DX-patched) and a local `RB4DX-PS4.zip` — or click **Check for Updates** to fetch the latest GitHub nightly release. Expand **Advanced** to adjust profile, `orbis-pub-cmd.exe` path, staging cache, or CLI compatibility flags (`--standalone-app`, `--allow-sfo-mismatch`, `--keep-redundant-files`).
 
 ![RB4DX Updater tab](docs/images/gui-updater.png)
 
@@ -154,7 +157,7 @@ Completed packages are published to `dist/<build-id>/` alongside `build-report.j
 | --- | --- |
 | **`CATEGORY='gd'` / merged full-app error in default patch mode** | Re-run with `--standalone-app --allow-sfo-mismatch` (`-StandaloneApp` in `build.ps1`) or enable **Standalone App** in the GUI. |
 | **`Encrypted retail PSN PKG or delta patch (-DP) detected`** | Replace your retail/delta PKG with a decrypted FPKG (zero passcode). |
-| **`No Ubuntu WSL distribution is installed`** | Run `wsl --install -d Ubuntu-24.04` in an elevated PowerShell, initialize your Ubuntu user, then re-run `.\install.ps1`. |
+| **`Windows .NET 8+ SDK is required`** | Run `winget install Microsoft.DotNet.SDK.8` in PowerShell, reopen PowerShell, then re-run `.\install.ps1`. |
 | **Non-reference SHA-256 warnings** | Expected for drop-in dumps and newer Deluxe nightlies — these are non-fatal warnings logged in `build-report.json`. |
 | **Missing or unsupported `orbis-pub-cmd.exe`** | Extract the complete Fake PKG Tools 3.87 archive (including DLLs and `ext/`) into `inputs/tools/`. |
 

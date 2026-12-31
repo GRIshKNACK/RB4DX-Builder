@@ -10,6 +10,20 @@ The RB4DX plugin is compiled directly into `eboot.bin` as a **100% position-inde
 
 ---
 
+## How It Works
+
+```mermaid
+flowchart LR
+    A["BYO Inputs (inputs/)<br/>• Decrypted FPKGs (Base+Update or Merged)<br/>• Deluxe ZIP / RB4DX folder<br/>• orbis-pub-cmd.exe (3.87)"]
+    B["Preflight & Anchor Validation<br/>• PKG Header + Title ID + SFO Check<br/>• Non-Reference SHA Warnings<br/>• 19 ELF Hook Anchors + SortStars"]
+    C["Static Patch & Repack<br/>• Compile PIE/GOT eboot.bin (2x Reproducible)<br/>• Stage Deluxe Assets + Preserve Keystone<br/>• Build PKG via orbis-pub-cmd & Restore npbind"]
+    D["Verified Output (dist/&lt;build&gt;/)<br/>• Verified PS4/PS5 PKG<br/>• build-report.json & SHA256SUMS.txt<br/>• INSTALL.txt"]
+
+    A --> B --> C --> D
+```
+
+---
+
 ## Prerequisites (Bring Your Own Files)
 
 ### System Requirements
@@ -25,7 +39,19 @@ The builder automatically detects your installed Ubuntu WSL distribution via `ws
 
 ### User-Supplied Input Files (`inputs/`)
 
-Place your own files in `inputs/` (all PKGs, ZIPs, and tools inside `inputs/` are ignored by Git):
+Drop your own files into `inputs/` using the layout below (all PKGs, ZIPs, and tools inside `inputs/` are ignored by Git):
+
+```text
+RB4DX-Builder/
+└── inputs/
+    ├── base.pkg                # Decrypted US CUSA02084 Base 01.00 FPKG (patch mode only)
+    ├── update.pkg              # Decrypted US CUSA02084 Update 02.21 FPKG (or merged gd v02.21 FPKG)
+    ├── RB4DX-PS4.zip           # Deluxe PS4/ShadPS4 ZIP (or extracted inputs/RB4DX/ps4/ folder)
+    └── tools/
+        ├── orbis-pub-cmd.exe   # User-supplied Fake PKG Tools 3.87 (keep DLLs & ext/ alongside)
+        ├── orbis-pub-prx.dll
+        └── ext/
+```
 
 | Input | Requirement | Default Path |
 | --- | --- | --- |
@@ -51,11 +77,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\launch-gui.ps1
 ```
 
-Inside the GUI:
-- **Tab 1 — RB4DX Updater**: Drop your merged `CUSA02084` v02.21 FPKG (stock or already RB4DX-patched) and a local `RB4DX-PS4.zip` (or click **Check for Updates**), then click **Update RB4DX PKG**. Expand `▸ Advanced` to toggle `Standalone App (--standalone-app)`, `Allow SFO Mismatch (--allow-sfo-mismatch)`, or `Keep Redundant Files (--keep-redundant-files)`.
-- **Tab 2 — Game Merger**: Drag-and-drop separate Base (`gd`) + Update (`gp`) FPKGs to merge any PS4 game into a single standalone `pkg_ps4_app` (with an optional **Also apply RB4DX** checkbox and patch/standalone flags).
-- **Tab 3 — DLC Merger**: Combine multiple `CATEGORY=ac` song DLC FPKGs.
-- **Tab 4 — Utilities**: Check PS5 `/data/RB4DX/static.log` over FTP and clean up `.work/` or cache folders safely.
+---
+
+## GUI Overview
+
+### 1. RB4DX Updater (Single Merged PKG Workflow)
+Drop your pre-merged Rock Band 4 v02.21 FPKG (stock or already RB4DX-patched) and a local `RB4DX-PS4.zip` — or click **Check for Updates** to fetch the latest GitHub nightly release. Expand **Advanced** to adjust profile, WSL distro (`Auto-detect Ubuntu` by default), staging cache, or CLI compatibility flags (`--standalone-app`, `--allow-sfo-mismatch`, `--keep-redundant-files`).
+
+![RB4DX Updater tab](docs/images/gui-updater.png)
+
+### 2. Game Merger (Base + Update FPKG Pair)
+Drag and drop separate PS4 Base (`gd`) and Update (`gp`) FPKGs onto either slot (smart drop routing auto-assigns them by `param.sfo`) to produce a single standalone `pkg_ps4_app` for any PS4 title — or check **Also apply RB4DX (CUSA02084 v02.21)** to build Rock Band 4 Deluxe directly from separate base and update dumps.
+
+![Game Merger tab](docs/images/gui-merger.png)
+
+### 3. DLC Merger (`CATEGORY=ac`)
+Combine multiple Rock Band 4 / PS4 song DLC FPKGs into split or single `pkg_ps4_ac_data` packs. Duplicate song shortnames and entitlement-only keys such as the Rivals Expansion (`RBEXPANSIONPACK1`) are automatically detected and excluded while multi-GB song packs remain ready to merge.
+
+![DLC Merger tab](docs/images/gui-dlc.png)
+
+### 4. Utilities (PS5 FTP Check & Workspace Cleanup)
+Verify live PIE/GOT hook initialization and ASLR image base from `/data/RB4DX/static.log` over FTP, and inspect or clean up `.work/`, `.cache/`, and old `dist/` folders while keeping `inputs/` unconditionally protected.
+
+![Utilities tab](docs/images/gui-utilities.png)
 
 ---
 

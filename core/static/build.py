@@ -25,8 +25,10 @@ ALLOWED_PIC_RELOCS={2,4}  # R_X86_64_PC32, R_X86_64_PLT32
 RELAXED_GOT_RELOCS={41,42}  # R_X86_64_GOTPCRELX, R_X86_64_REX_GOTPCRELX (only if relaxed to RIP-relative LEA)
 FORBIDDEN_SECTIONS={'.got','.got.plt','.plt','.data.rel.ro','.rela.dyn','.rel.dyn'}
 
-def wsl(*args):
-    subprocess.run(['wsl','-d',__import__('os').environ.get('RB4DX_WSL_DISTRO','Ubuntu'),'--cd',str(ROOT),'--exec',*args],check=True)
+def run_compile(label):
+    creation=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
+    subprocess.run([sys.executable,str(ROOT/'static/compile.py'),label],
+                   cwd=str(ROOT),check=True,creationflags=creation)
 
 def replace_exact(text,old,new):
     assert text.count(old)==1,(old,text.count(old))
@@ -291,7 +293,7 @@ def verify_stock_eboot_sha256(stock_bytes, allow_eboot_sha256=None):
 
 def build_one(label,stock,stock_sha=EXPECTED,stock_overridden=False):
     build=ROOT/'static'/label;build.mkdir(exist_ok=True)
-    wsl('bash','static/compile.sh',label)
+    run_compile(label)
     with (build/'payload.elf').open('rb') as stream:
         elf=ELFFile(stream)
         syms={s.name:s['st_value'] for s in elf.get_section_by_name('.symtab').iter_symbols()}

@@ -8,8 +8,9 @@ import sys
 import tarfile
 import urllib.request
 from .common import (
-    LOCK, PKGTOOL_DIR, PKGTOOL_EXE, ROOT,
-    pkgtool_command, read_json, run, sha256, wsl, write_json,
+    CLANG_EXE, LLD_EXE, LLVM_DIR, LLVM_VERSION, LOCK, OO_SDK_DIR, OO_SDK_WIN_BIN_DIR,
+    PKGTOOL_DIR, PKGTOOL_EXE, ROOT,
+    llvm_tool_path, pkgtool_command, read_json, run, sha256, wsl, write_json,
 )
 
 PREFERRED_UBUNTU_DISTROS = ('Ubuntu-24.04', 'Ubuntu-22.04', 'Ubuntu')
@@ -30,6 +31,114 @@ PKGTOOL_REQUIRED_VERBS = (
     'pkg_restorenpbind',
     'pkg_verifyfiles',
 )
+DEFAULT_LLVM_SPEC = {
+    'version': LLVM_VERSION,
+    'url': 'https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz',
+    'sha256': '22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8',
+}
+LLVM_REQUIRED_BINS = (
+    'clang.exe',
+    'clang++.exe',
+    'ld.lld.exe',
+    'lld-link.exe',
+    'llvm-objcopy.exe',
+    'llvm-readelf.exe',
+)
+LLVM_RUNTIME_DLL_PREFIXES = (
+    'api-ms-win-',
+    'msvcp140',
+    'vcruntime140',
+    'ucrtbase',
+    'concrt140',
+)
+
+
+def _should_extract_llvm_member(rel_posix):
+    """Select required LLVM binaries, VC/CRT runtime DLLs, and lib/clang builtin headers."""
+    if rel_posix.startswith('lib/clang/'):
+        return True
+    if rel_posix.startswith('bin/'):
+        name = rel_posix[len('bin/'):]
+        if '/' in name:
+            return False
+        lower = name.lower()
+        if lower in LLVM_REQUIRED_BINS:
+            return True
+        if lower.endswith('.dll') and lower.startswith(LLVM_RUNTIME_DLL_PREFIXES):
+            return True
+    return False
+
+
+def verify_llvm_native(llvm_dir=None):
+    """Verify portable Windows clang.exe and ld.lld.exe execute natively and report LLVM 18."""
+    base = Path(llvm_dir) if llvm_dir is not None else LLVM_DIR
+    clang_exe = llvm_tool_path('clang.exe', base)
+    lld_exe = llvm_tool_path('ld.lld.exe', base)
+    for label, binary in (('clang.exe', clang_exe), ('ld.lld.exe', lld_exe)):
+        if not binary.is_file():
+            raise RuntimeError(f'Portable Windows LLVM binary missing: {binary}')
+    clang_ver = run([str(clang_exe), '--version'], cwd=base, capture=True)
+    lld_ver = run([str(lld_exe), '--version'], cwd=base, capture=True)
+    if '18.' not in clang_ver.splitlines()[0]:
+        raise RuntimeError(f'Portable Windows clang.exe must be LLVM 18 (found: {clang_ver.splitlines()[0]}).')
+    if '18.' not in lld_ver.splitlines()[0]:
+        raise RuntimeError(f'Portable Windows ld.lld.exe must be LLD 18 (found: {lld_ver.splitlines()[0]}).')
+    return {'clang': clang_ver, 'lld': lld_ver}
+
+
+def setup_llvm(spec=None, *, cache_dir=None, destination=None):
+    """Download, verify SHA256, extract, and validate portable Windows LLVM 18.1.8."""
+    spec = spec or DEFAULT_LLVM_SPEC
+    cache = Path(cache_dir) if cache_dir is not None else (ROOT / '.cache')
+    cache.mkdir(parents=True, exist_ok=True)
+    version = spec.get('version', LLVM_VERSION)
+    archive = cache / f'clang+llvm-{version}-x86_64-pc-windows-msvc.tar.xz'
+    dest = Path(destination) if destination is not None else LLVM_DIR
+    marker = dest / '.source-sha256'
+    if (marker.is_file()
+            and marker.read_text(encoding='utf-8').strip() == spec['sha256']
+            and all((dest / 'bin' / name).is_file() for name in LLVM_REQUIRED_BINS)):
+        return verify_llvm_native(dest)
+
+    if not archive.is_file() or sha256(archive) != spec['sha256']:
+        partial = archive.with_name(archive.name + '.part')
+        print(f'Downloading portable Windows LLVM {version} (~936 MB)...', flush=True)
+        request = urllib.request.Request(spec['url'], headers={'User-Agent': 'RB4DX-Static-Builder/0.2'})
+        with urllib.request.urlopen(request, timeout=300) as response, partial.open('wb') as output:
+            shutil.copyfileobj(response, output, 1024 * 1024)
+        if sha256(partial) != spec['sha256']:
+            partial.unlink(missing_ok=True)
+            raise RuntimeError('Portable Windows LLVM download does not match its pinned SHA256.')
+        partial.replace(archive)
+
+    print(f'Extracting portable Windows LLVM {version} into {dest}...', flush=True)
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, 'r:xz') as source:
+        for member in source:
+            parts = PurePosixPath(member.name).parts
+            if len(parts) < 2:
+                continue
+            relative = PurePosixPath(*parts[1:])
+            rel_posix = relative.as_posix()
+            if not _should_extract_llvm_member(rel_posix):
+                continue
+            if relative.is_absolute() or '..' in relative.parts or '\\' in str(relative):
+                raise RuntimeError('Unexpected path in LLVM archive: ' + member.name)
+            if member.isdir():
+                continue
+            if not member.isfile():
+                raise RuntimeError('LLVM archive contains an unexpected symlink or special file: ' + member.name)
+            target = dest / Path(*relative.parts)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.extractfile(member) as stream, target.open('wb') as output:
+                shutil.copyfileobj(stream, output, 1024 * 1024)
+
+    missing = [name for name in LLVM_REQUIRED_BINS if not (dest / 'bin' / name).is_file()]
+    if missing:
+        raise RuntimeError(f'Extracted LLVM toolchain is missing required binaries: {", ".join(missing)}')
+    versions = verify_llvm_native(dest)
+    marker.write_text(spec['sha256'] + '\n', encoding='utf-8')
+    return versions
 
 
 def parse_dotnet_major(version_text):
@@ -217,51 +326,57 @@ def sysroot(spec):
         partial.replace(archive)
     destination = cache / 'oo-sdk'
     marker = destination / '.source-sha256'
-    if marker.is_file() and marker.read_text().strip() == spec['sha256']:
+    win_bin_prefix = spec.get('win_bin_prefix', 'OpenOrbis/PS4Toolchain/bin/windows/')
+    if (marker.is_file()
+            and marker.read_text().strip() == spec['sha256']
+            and (destination / 'include/stdio.h').is_file()
+            and (destination / 'bin/windows/create-fself.exe').is_file()):
         return destination
     destination.mkdir(exist_ok=True)
+    extract_roots = (
+        (spec['prefix'], destination / 'include'),
+        (win_bin_prefix, destination / 'bin/windows'),
+    )
     with tarfile.open(archive, 'r:gz') as source:
         for member in source:
-            if not member.name.startswith(spec['prefix']):
+            matched = None
+            for prefix, base_out in extract_roots:
+                if member.name.startswith(prefix):
+                    matched = (prefix, base_out)
+                    break
+            if matched is None:
                 continue
-            relative = PurePosixPath(member.name[len(spec['prefix']):])
+            prefix, base_out = matched
+            relative = PurePosixPath(member.name[len(prefix):])
+            if not relative.parts:
+                continue
             if relative.is_absolute() or '..' in relative.parts or '\\' in str(relative):
                 raise RuntimeError('Unexpected path in OpenOrbis archive.')
             if member.isdir():
                 continue
             if not member.isfile():
-                raise RuntimeError('OpenOrbis headers contain an unexpected symlink or special file.')
-            target = destination / 'include' / Path(*relative.parts)
+                raise RuntimeError('OpenOrbis archive contains an unexpected symlink or special file.')
+            target = base_out / Path(*relative.parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             with source.extractfile(member) as stream, target.open('wb') as output:
                 shutil.copyfileobj(stream, output)
     if not (destination / 'include/stdio.h').is_file():
         raise RuntimeError('Sysroot does not contain stdio.h.')
+    if not (destination / 'bin/windows/create-fself.exe').is_file():
+        raise RuntimeError('OpenOrbis Windows toolchain binaries (bin/windows/create-fself.exe) missing.')
     marker.write_text(spec['sha256'] + '\n')
     return destination
 
 
 def install(distro=None, skip_system_packages=False):
     if os.name != 'nt':
-        raise RuntimeError('This version of the builder runs on Windows with Ubuntu WSL.')
+        raise RuntimeError('This version of the builder runs natively on Windows.')
     if sys.version_info < (3, 11):
         raise RuntimeError('Python 3.11 or later is required.')
     if not shutil.which('git'):
         raise RuntimeError('Install Git for Windows and reopen PowerShell.')
     windows_dotnet = detect_windows_dotnet_sdk()
     print(f'Using Windows .NET SDK: {windows_dotnet}', flush=True)
-    distro = resolve_wsl_distro(distro)
-    print(f'Using WSL distribution: {distro}', flush=True)
-    wsl(distro, 'true', capture=True)
-    if not skip_system_packages:
-        print('Preparing Clang 18 compilers in WSL (sudo may prompt for your password)...', flush=True)
-        wsl(distro, 'sudo', 'apt-get', 'update', interactive=True)
-        wsl(distro, 'sudo', 'apt-get', 'install', '-y', 'clang-18', 'lld-18', interactive=True)
-    versions = {name: wsl(distro, executable, '--version', capture=True)
-                for name, executable in (('clang', 'clang-18'), ('lld', 'ld.lld-18'))}
-    if '18.' not in versions['clang'].splitlines()[0]:
-        raise RuntimeError('Compiler must be Clang 18.')
-    versions['dotnet'] = windows_dotnet
     lock = read_json(LOCK)
     for name, source in lock['repositories'].items():
         print(f'Preparing {name} at {source["commit"][:12]}...', flush=True)
@@ -283,7 +398,14 @@ def install(distro=None, skip_system_packages=False):
         if hashlib.sha256(text.encode('utf-8')).hexdigest() != expected:
             raise RuntimeError('Modified dependency file content does not match expected SHA256: ' + name)
     shutil.copyfile(ROOT / 'patches/PkgTool.Local.csproj', library / 'PkgTool.Local.csproj')
-    sysroot(lock['sysroot'])
+    oo_sdk = sysroot(lock['sysroot'])
+    print('Preparing portable Windows LLVM 18.1.8...', flush=True)
+    llvm_versions = setup_llvm(lock.get('llvm', DEFAULT_LLVM_SPEC))
+    versions = {
+        'clang': llvm_versions['clang'],
+        'lld': llvm_versions['lld'],
+        'dotnet': windows_dotnet,
+    }
     print('Publishing native Windows PkgTool.Local.exe (win-x64)...', flush=True)
     pkgtool_binary = build_pkgtool_native(
         library=library,
@@ -291,8 +413,13 @@ def install(distro=None, skip_system_packages=False):
         log=ROOT / '.cache/setup-dotnet.log',
         dotnet_version=windows_dotnet,
     )
-    write_json(ROOT / '.cache/setup.json', {'distro': distro, 'versions': versions,
-               'pkgtool_exe': str(pkgtool_binary),
-               'dependencies_lock_sha256': sha256(LOCK),
-               'liborbispkg_patch_sha256': sha256(patch)})
-    print('Dependencies ready. Nothing was installed on the console.', flush=True)
+    write_json(ROOT / '.cache/setup.json', {
+        'mode': 'native-windows',
+        'versions': versions,
+        'llvm_dir': str(LLVM_DIR),
+        'oo_sdk_win_bin': str(oo_sdk / 'bin/windows'),
+        'pkgtool_exe': str(pkgtool_binary),
+        'dependencies_lock_sha256': sha256(LOCK),
+        'liborbispkg_patch_sha256': sha256(patch),
+    })
+    print('Dependencies ready (native Windows; no WSL required). Nothing was installed on the console.', flush=True)

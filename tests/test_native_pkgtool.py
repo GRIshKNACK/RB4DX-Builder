@@ -218,9 +218,10 @@ class NativeWindowsPkgToolTests(unittest.TestCase):
         self.assertNotIn('linux_path', pipeline_src)
         self.assertIn('.cache/tools/pkgtool-win-x64', pipeline_src)
 
-        # WSL compilation path must remain intact for Phase 1
+        # Phase 2: build.py invokes native compile.py directly (zero WSL)
         build_src = (common.ROOT / 'core/static/build.py').read_text(encoding='utf-8')
-        self.assertIn("wsl('bash','static/compile.sh',label)", build_src)
+        self.assertIn("static/compile.py", build_src)
+        self.assertNotIn("wsl('bash'", build_src)
 
     def test_universal_merge_streams_native_pkgtool_without_wsl(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -253,11 +254,11 @@ class NativeWindowsPkgToolTests(unittest.TestCase):
                     raise RuntimeError('stop-after-extract')
                 return ''
 
+            self.assertFalse(hasattr(universal_mod, 'resolve_wsl_distro'))
             with patch.object(universal_mod, 'PKGTOOL_EXE', fake_exe), \
                  patch.object(universal_mod, 'ROOT', tmp_path), \
                  patch.object(universal_mod, '_load_core_module', return_value=object()), \
-                 patch.object(universal_mod, '_stream_subprocess', side_effect=fake_stream), \
-                 patch.object(universal_mod, 'resolve_wsl_distro', side_effect=AssertionError('WSL not needed for merge')):
+                 patch.object(universal_mod, '_stream_subprocess', side_effect=fake_stream):
                 with self.assertRaisesRegex(RuntimeError, 'stop-after-extract'):
                     universal_mod.run_universal_merge(
                         base_pkg=base_pkg,

@@ -14,7 +14,6 @@ import xml.etree.ElementTree as ET
 from ..common import PKGTOOL_EXE, ROOT, environment, pkgtool_command, profile, read_json, sha256, write_json
 from ..inputs import inspect_bundle, read_pkg_sfo, stage_assets
 from ..pipeline import format_pkgtool_error
-from ..setup import resolve_wsl_distro
 from .inspector import can_safely_replace_in_place, classify_game_pkgs
 
 REPACK_CACHE_ROOT = ROOT / '.cache/repack-base'
@@ -256,7 +255,6 @@ def _find_fast_repack_cache(pkg_sha, plugin_commit):
 def run_fast_nightly_repack(*, pkg_info, deluxe_path, packager_path, distro=None,
                             log_cb=None, step_cb=None, cancel_check=None):
     """Swap only RB4DX/ps4/ assets on a cached compiled+extracted work tree, then repack & verify."""
-    distro = resolve_wsl_distro(distro)
     def log(msg):
         if log_cb:
             log_cb(msg)
@@ -303,7 +301,7 @@ def run_fast_nightly_repack(*, pkg_info, deluxe_path, packager_path, distro=None
         step_cb(3, 5, 'Updating GP4 project & PlayGo layout...')
     fix_playgo = _load_core_module('gui_fix_playgo', 'core/static/fix_playgo.py')
     gp4 = work / 'staging/RB4DX-static.gp4'
-    env = environment(distro)
+    env = _native_env(distro)
     _stream_subprocess(
         [packager_path, 'gp4_proj_create', '--volume_type', 'pkg_ps4_app',
          '--content_id', profile()['content_id'], '--passcode', '0' * 32,
@@ -519,7 +517,7 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
             cancel_check=cancel_check,
         )
 
-    resolved_distro = resolve_wsl_distro(distro)
+    resolved_distro = (str(distro).strip() if distro else None)
 
     if not deluxe_path or not Path(deluxe_path).exists():
         raise RuntimeError('Select or download a RB4DX Deluxe ZIP / folder first.')
@@ -574,7 +572,7 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
         if log_cb:
             log_cb('Running CLI: ' + ' '.join(cmd))
         out = _stream_subprocess(
-            cmd, cwd=ROOT, env=environment(resolved_distro),
+            cmd, cwd=ROOT, env=_native_env(resolved_distro),
             log_cb=log_cb, step_cb=step_cb, cancel_check=cancel_check,
         )
         # Extract published destination from CLI output or .work/latest.json

@@ -9,6 +9,19 @@ PROFILE = ROOT / 'profiles/us-02.21-ps5-13.60.json'
 LOCK = ROOT / 'dependencies.lock.json'
 PKGTOOL_DIR = ROOT / '.cache/tools/pkgtool-win-x64'
 PKGTOOL_EXE = PKGTOOL_DIR / 'PkgTool.Local.exe'
+LLVM_VERSION = '18.1.8'
+LLVM_DIR = ROOT / '.cache/tools/llvm-18.1.8'
+LLVM_BIN_DIR = LLVM_DIR / 'bin'
+CLANG_EXE = LLVM_BIN_DIR / 'clang.exe'
+LLD_EXE = LLVM_BIN_DIR / 'ld.lld.exe'
+OO_SDK_DIR = ROOT / '.cache/oo-sdk'
+OO_SDK_WIN_BIN_DIR = OO_SDK_DIR / 'bin/windows'
+
+
+def llvm_tool_path(tool_name, llvm_dir=None):
+    """Return path to a portable Windows LLVM tool executable (e.g., clang.exe, ld.lld.exe)."""
+    base = Path(llvm_dir) if llvm_dir is not None else LLVM_DIR
+    return base / 'bin' / tool_name
 
 
 def pkgtool_exe(work_dir=None):

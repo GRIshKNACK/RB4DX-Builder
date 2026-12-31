@@ -1,4 +1,22 @@
 #pragma once
+#ifdef RB4DX_FS_DLL
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdarg.h>
+typedef int mode_t;
+typedef long long ssize_t;
+typedef long long off_t;
+void *calloc(size_t nmemb, size_t size);
+void *memcpy(void *dst, const void *src, size_t n);
+void *memset(void *dst, int c, size_t n);
+void *memchr(const void *s, int c, size_t n);
+size_t strlen(const char *s);
+int strcmp(const char *a, const char *b);
+int strncmp(const char *a, const char *b, size_t n);
+char *strcpy(char *dst, const char *src);
+int snprintf(char *buf, size_t n, const char *fmt, ...);
+#else
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -7,6 +25,11 @@
 #include <stdarg.h>
 #include <string.h>
 #include <sys/types.h>
+#ifdef _WIN32
+typedef int mode_t;
+typedef long long ssize_t;
+#endif
+#endif
 typedef uint16_t OrbisKernelMode;
 typedef struct { unsigned char unused[256]; } OrbisKernelStat;
 typedef struct KFileShim KFile;

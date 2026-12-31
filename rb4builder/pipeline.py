@@ -6,11 +6,10 @@ import shutil
 import sys
 import uuid
 from .common import (
-    LOCK, PKGTOOL_DIR, PKGTOOL_EXE, PROFILE, ROOT,
+    CLANG_EXE, LLD_EXE, LLVM_DIR, LOCK, OO_SDK_WIN_BIN_DIR, PKGTOOL_DIR, PKGTOOL_EXE, PROFILE, ROOT,
     environment, pkgtool_command, profile, read_json, run, sha256, write_json,
 )
 from .inputs import _env_flag, _parse_sha256_override, stage_assets
-from .setup import resolve_wsl_distro
 
 NAME = 'UP8802-CUSA02084_00-ROCKBAND4PS40000-A0221-V0100.pkg'
 
@@ -74,6 +73,8 @@ def assemble_workspace(work):
         ('.cache/tools/pkgtool-win-x64', 'bin/pkgtool'),
     ):
         shutil.copytree(ROOT / source, work / destination)
+    if OO_SDK_WIN_BIN_DIR.is_dir():
+        shutil.copytree(OO_SDK_WIN_BIN_DIR, work / 'tools/oo-sdk/bin/windows')
     shutil.copyfile(PROFILE, work / 'profile.json')
 
 
@@ -270,7 +271,6 @@ def build(values, evidence, distro=None, compile_only=False, *,
           allow_plugin_prx_sha256=None, allow_eboot_sha256=None,
           allow_unverified_output_eboot=False, keep_redundant_files=False,
           standalone_app=False, reuse_work=None):
-    distro = resolve_wsl_distro(distro)
     standalone = bool(standalone_app) or _env_flag('RB4DX_STANDALONE_APP') or evidence.get('package_mode') == 'app'
     package_mode = 'app' if standalone else 'patch'
     evidence['package_mode'] = package_mode
@@ -283,7 +283,8 @@ def build(values, evidence, distro=None, compile_only=False, *,
     source_hashes = source_inventory()
     assemble_workspace(work)
     write_json(work / 'source-snapshot.json', source_hashes)
-    env = environment(distro)
+    env = environment(distro or '')
+    env['RB4DX_LLVM_DIR'] = str(LLVM_DIR)
     resolved_eboot_override = (
         _parse_sha256_override(allow_eboot_sha256, '--allow-eboot-sha256')
         if allow_eboot_sha256 is not None
@@ -319,6 +320,11 @@ def build(values, evidence, distro=None, compile_only=False, *,
         config = {name: (str(path) if path is not None else None) for name, path in values.items()}
         config['package_mode'] = package_mode
         config['pkgtool'] = str(PKGTOOL_EXE)
+        config['llvm_dir'] = str(LLVM_DIR)
+        config['clang'] = str(CLANG_EXE)
+        config['lld'] = str(LLD_EXE)
+        if OO_SDK_WIN_BIN_DIR.is_dir():
+            config['oo_sdk_win_bin'] = str(OO_SDK_WIN_BIN_DIR)
         if evidence.get('title_id'):
             config['title_id'] = evidence['title_id']
         if evidence.get('content_id'):
@@ -486,7 +492,6 @@ def build(values, evidence, distro=None, compile_only=False, *,
 
 def resume_packaging(work_dir, distro=None):
     """Resume Steps 6-8 (package, restore npbind, verify, publish to dist/) on an already-staged work folder."""
-    distro = resolve_wsl_distro(distro)
     work = Path(work_dir).resolve()
     if not work.is_dir():
         raise RuntimeError(f'Work folder does not exist: {work}')
@@ -497,7 +502,7 @@ def resume_packaging(work_dir, distro=None):
     selection = read_json(work / 'deluxe-selection.json')
     compiled = read_json(work / 'static/build-report.json')
     source_hashes = read_json(work / 'source-snapshot.json')
-    env = environment(distro)
+    env = environment(distro or '')
 
     def step(label, action):
         print('\n' + label, flush=True)

@@ -1254,7 +1254,7 @@ class BuildReportAndCliTests(unittest.TestCase):
     def test_firmware_independent_got_and_state_window_invariants(self):
         repo = Path(__file__).resolve().parents[1]
         build_src = (repo / 'core/static/build.py').read_text(encoding='utf-8')
-        compile_src = (repo / 'core/static/compile.sh').read_text(encoding='utf-8')
+        compile_src = (repo / 'core/static/compile.py').read_text(encoding='utf-8')
         common_src = (repo / 'core/static/include/GoldHEN/Common.h').read_text(encoding='utf-8')
         bootstrap_src = (repo / 'core/static/bootstrap.c').read_text(encoding='utf-8')
         runtime_src = (repo / 'core/static/runtime.h').read_text(encoding='utf-8')

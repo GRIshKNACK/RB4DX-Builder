@@ -16,7 +16,13 @@
   "sysroot": {
     "url": "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz",
     "sha256": "3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526",
-    "prefix": "OpenOrbis/PS4Toolchain/include/"
+    "prefix": "OpenOrbis/PS4Toolchain/include/",
+    "win_bin_prefix": "OpenOrbis/PS4Toolchain/bin/windows/"
+  },
+  "llvm": {
+    "version": "18.1.8",
+    "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz",
+    "sha256": "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8"
   },
   "packager_sha256": "9d136a27a0739555329e46b61208b7105d4c5aea5644cbf8052bfed4250d0e1b",
   "local_overlay_text_sha256": {

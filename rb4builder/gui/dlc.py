@@ -10,8 +10,9 @@ import struct
 import subprocess
 import uuid
 import xml.etree.ElementTree as ET
-from ..common import ROOT, environment, linux_path, sha256, wsl, write_json
+from ..common import PKGTOOL_EXE, ROOT, pkgtool_command, run, sha256, write_json
 from ..inputs import read_pkg_sfo
+from ..pipeline import format_pkgtool_error
 
 SONG_EXTENSIONS = {
     '.mogg', '.rbsong', '.mid', '.songdta_ps4', '.milo_ps4', '.png_ps4',
@@ -386,9 +387,9 @@ def build_dlc_merged_pkgs(items, *, content_id_base, pack_title, max_split_gib=2
     packager_path = Path(packager or (ROOT / 'inputs/tools/orbis-pub-cmd.exe')).resolve()
     if not packager_path.is_file():
         raise RuntimeError(f'orbis-pub-cmd.exe not found at: {packager_path}')
-    pkgtool = ROOT / '.cache/pkgtool/PkgTool.Local.dll'
+    pkgtool = PKGTOOL_EXE
     if not pkgtool.is_file():
-        raise RuntimeError('PkgTool.Local.dll is not installed in .cache/pkgtool/. Run setup first.')
+        raise RuntimeError(f'PkgTool.Local.exe is not installed at {pkgtool}. Run setup first.')
 
     max_bytes = int(max_split_gib * (1024 ** 3)) if max_split_gib and max_split_gib > 0 else 0
     batches = plan_dlc_batches(items, max_split_bytes=max_bytes)
@@ -425,8 +426,13 @@ def build_dlc_merged_pkgs(items, *, content_id_base, pack_title, max_split_gib=2
             log(f'  Extracting {item.path.name} ({", ".join(item.song_shortnames) or "payload"})...')
             sub = work / f'batch-{idx + 1}' / ('extract-' + uuid.uuid4().hex[:6])
             sub.mkdir(parents=True, exist_ok=True)
-            wsl(distro, 'dotnet', '.cache/pkgtool/PkgTool.Local.dll', 'pkg_extract',
-                linux_path(item.path, distro), linux_path(sub, distro))
+            try:
+                run(pkgtool_command('pkg_extract', str(item.path), str(sub), exe=pkgtool), capture=True)
+            except RuntimeError as exc:
+                friendly = format_pkgtool_error(exc, pkg_label=item.path.name)
+                if friendly:
+                    raise RuntimeError(friendly) from exc
+                raise
             # Overlay non-sce_sys payload files into combined staging
             for f in sub.rglob('*'):
                 if not f.is_file():

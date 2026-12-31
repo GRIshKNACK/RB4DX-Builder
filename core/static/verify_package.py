@@ -9,9 +9,22 @@ import subprocess
 ROOT=Path(__file__).resolve().parents[1]
 NAME='UP8802-CUSA02084_00-ROCKBAND4PS40000-A0221-V0100.pkg'
 
-def wsl(*args):
-    result=subprocess.run(['wsl','-d',__import__('os').environ.get('RB4DX_WSL_DISTRO','Ubuntu'),'--cd',str(ROOT),'--exec',*args],
-                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+def _resolve_pkgtool(config=None):
+    configured=(config or {}).get('pkgtool')
+    if configured and Path(configured).is_file():
+        return Path(configured)
+    local_exe=ROOT/'bin/pkgtool/PkgTool.Local.exe'
+    if local_exe.is_file():
+        return local_exe
+    raise RuntimeError(f'Native PkgTool.Local.exe not found (checked {configured!r} and {local_exe}).')
+
+def run_pkgtool(*args,pkgtool=None):
+    binary=Path(pkgtool) if pkgtool is not None else _resolve_pkgtool(
+        json.loads((ROOT/'config.json').read_text(encoding='utf-8')) if (ROOT/'config.json').is_file() else None
+    )
+    creation=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
+    result=subprocess.run([str(binary),*(str(a) for a in args)],cwd=str(ROOT),
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=creation)
     if result.returncode:
         (ROOT/'staging/verification-tool-failure.log').write_bytes(result.stdout)
         print(result.stdout.decode(errors='replace')[-6000:],flush=True)
@@ -105,19 +118,20 @@ def main():
         keystone_sha=keystone_info['sha256']
         files['sce_sys/keystone']={'size':keystone_info['size'],'sha256':keystone_sha}
     manifest=ROOT/'static/package-file-manifest.json';manifest.write_text(json.dumps({'files':files},indent=2))
-    result=wsl('dotnet','bin/pkgtool/PkgTool.Local.dll','pkg_verifyfiles','dist/'+output_name,'static/package-file-manifest.json')
-    (ROOT/'staging/packaged-files-verify.log').write_bytes(result.stdout);print(result.stdout.decode(),flush=True)
-    entries=wsl('dotnet','bin/pkgtool/PkgTool.Local.dll','pkg_listentries','dist/'+output_name).stdout.decode()
+    pkgtool=_resolve_pkgtool(json.loads((ROOT/'config.json').read_text(encoding='utf-8')))
+    result=run_pkgtool('pkg_verifyfiles','dist/'+output_name,'static/package-file-manifest.json',pkgtool=pkgtool)
+    (ROOT/'staging/packaged-files-verify.log').write_bytes(result.stdout);print(result.stdout.decode(errors='replace'),flush=True)
+    entries=run_pkgtool('pkg_listentries','dist/'+output_name,pkgtool=pkgtool).stdout.decode(errors='replace')
     line=next(line for line in entries.splitlines() if line.rstrip().endswith('PARAM_SFO'))
     index=re.search(r'\s(\d+)\s+PARAM_SFO\s*$',line).group(1)
-    wsl('dotnet','bin/pkgtool/PkgTool.Local.dll','pkg_extractentry','dist/'+output_name,index,'staging/packaged-param.sfo')
+    run_pkgtool('pkg_extractentry','dist/'+output_name,index,'staging/packaged-param.sfo',pkgtool=pkgtool)
     values=sfo_values((ROOT/'staging/packaged-param.sfo').read_bytes())
     validate_packaged_sfo(values,package_mode=package_mode)
     for label,filename in [('NPBIND_DAT','npbind.dat'),('NPTITLE_DAT','nptitle.dat')]:
         row=next(line for line in entries.splitlines() if line.rstrip().endswith(label))
         index=row.split()[3]
-        wsl('dotnet','bin/pkgtool/PkgTool.Local.dll','pkg_extractentry','--passcode','0'*32,
-            'dist/'+output_name,index,'staging/verified-'+filename)
+        run_pkgtool('pkg_extractentry','--passcode','0'*32,
+            'dist/'+output_name,index,'staging/verified-'+filename,pkgtool=pkgtool)
         assert (ROOT/('staging/verified-'+filename)).read_bytes()==(ROOT/'stock'/filename).read_bytes(),label
     binding=(ROOT/'staging/verified-npbind.dat').read_bytes()
     assert binding[:4]==bytes.fromhex('d294a018') and len(binding)==532
@@ -125,7 +139,7 @@ def main():
     assert b'NPWR09056_00' in binding
     trophy_line=next(line for line in entries.splitlines() if line.rstrip().endswith('TROPHY__TROPHY00_TRP'))
     trophy_index=re.search(r'\s(\d+)\s+TROPHY__TROPHY00_TRP\s*$',trophy_line).group(1)
-    wsl('dotnet','bin/pkgtool/PkgTool.Local.dll','pkg_extractentry','dist/'+output_name,trophy_index,'staging/packaged-trophy.trp')
+    run_pkgtool('pkg_extractentry','dist/'+output_name,trophy_index,'staging/packaged-trophy.trp',pkgtool=pkgtool)
     original_trophy=ROOT/'staging/stock-update/sce_sys/trophy/trophy00.trp'
     assert hashlib.sha256((ROOT/'staging/packaged-trophy.trp').read_bytes()).digest()==hashlib.sha256(original_trophy.read_bytes()).digest()
     with pkg.open('rb') as file:sha=hashlib.file_digest(file,'sha256').hexdigest()

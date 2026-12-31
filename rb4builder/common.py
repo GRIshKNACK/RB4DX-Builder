@@ -7,6 +7,23 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = ROOT / 'profiles/us-02.21-ps5-13.60.json'
 LOCK = ROOT / 'dependencies.lock.json'
+PKGTOOL_DIR = ROOT / '.cache/tools/pkgtool-win-x64'
+PKGTOOL_EXE = PKGTOOL_DIR / 'PkgTool.Local.exe'
+
+
+def pkgtool_exe(work_dir=None):
+    """Return the native Windows PkgTool.Local.exe path."""
+    if work_dir is not None:
+        candidate = Path(work_dir) / 'bin/pkgtool/PkgTool.Local.exe'
+        if candidate.is_file():
+            return candidate
+    return PKGTOOL_EXE
+
+
+def pkgtool_command(*args, exe=None):
+    """Build a direct native Windows argv list for PkgTool.Local.exe (no WSL)."""
+    binary = Path(exe) if exe is not None else PKGTOOL_EXE
+    return [str(binary), *(str(arg) for arg in args)]
 
 
 def read_json(path):

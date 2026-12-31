@@ -5,7 +5,10 @@ import os
 import shutil
 import sys
 import uuid
-from .common import ROOT, LOCK, PROFILE, environment, linux_path, profile, read_json, run, sha256, wsl, write_json
+from .common import (
+    LOCK, PKGTOOL_DIR, PKGTOOL_EXE, PROFILE, ROOT,
+    environment, pkgtool_command, profile, read_json, run, sha256, write_json,
+)
 from .inputs import _env_flag, _parse_sha256_override, stage_assets
 from .setup import resolve_wsl_distro
 
@@ -33,6 +36,22 @@ def format_pkgtool_error(error_text, pkg_label=None):
     return None
 
 
+def run_pkgtool(*args, cwd=ROOT, exe=None, pkg_label=None):
+    """Run native Windows PkgTool.Local.exe directly (no WSL) with friendly encrypted-PKG error translation."""
+    binary = Path(exe) if exe is not None else PKGTOOL_EXE
+    if not binary.is_file():
+        raise RuntimeError(
+            f'Native PkgTool.Local.exe not found at {binary}. Run setup first.'
+        )
+    try:
+        return run(pkgtool_command(*args, exe=binary), cwd=cwd, capture=True)
+    except RuntimeError as exc:
+        friendly = format_pkgtool_error(exc, pkg_label=pkg_label)
+        if friendly:
+            raise RuntimeError(friendly) from exc
+        raise
+
+
 def source_inventory():
     paths = [path for folder in ('rb4builder', 'core', 'patches', 'profiles')
              for path in (ROOT / folder).rglob('*')
@@ -52,7 +71,7 @@ def assemble_workspace(work):
         ('.cache/plugin/include', 'upstream/include'),
         ('.cache/openorbis/include', 'tools/OpenOrbis/include'),
         ('.cache/oo-sdk/include', 'tools/oo-sdk/include'),
-        ('.cache/pkgtool', 'bin/pkgtool'),
+        ('.cache/tools/pkgtool-win-x64', 'bin/pkgtool'),
     ):
         shutil.copytree(ROOT / source, work / destination)
     shutil.copyfile(PROFILE, work / 'profile.json')
@@ -294,24 +313,16 @@ def build(values, evidence, distro=None, compile_only=False, *,
             raise
 
     def pkg(*args):
-        try:
-            return wsl(distro, 'dotnet', 'bin/pkgtool/PkgTool.Local.dll', *args, cwd=work, capture=True)
-        except RuntimeError as exc:
-            friendly = format_pkgtool_error(exc, pkg_label=values['update_pkg'].name)
-            if friendly:
-                raise RuntimeError(friendly) from exc
-            raise
+        return run_pkgtool(*args, cwd=work, pkg_label=values['update_pkg'].name)
 
     try:
         config = {name: (str(path) if path is not None else None) for name, path in values.items()}
         config['package_mode'] = package_mode
+        config['pkgtool'] = str(PKGTOOL_EXE)
         if evidence.get('title_id'):
             config['title_id'] = evidence['title_id']
         if evidence.get('content_id'):
             config['content_id'] = evidence['content_id']
-        config['update_linux'] = linux_path(values['update_pkg'], distro)
-        if values.get('base_pkg') is not None:
-            config['base_linux'] = linux_path(values['base_pkg'], distro)
         if resolved_eboot_override:
             config['allow_eboot_sha256'] = resolved_eboot_override
         if resolved_keep_redundant:
@@ -349,7 +360,7 @@ def build(values, evidence, distro=None, compile_only=False, *,
             if not selection['reference_assets_match']:
                 print('WARNING: Selected Deluxe assets differ from the tested reference manifest and will be recorded as untested compatibility.', flush=True)
             step('2/8 · Extracting and verifying the stock executable...',
-                 lambda: pkg('pkg_extractfile', config['update_linux'], 'eboot.bin', 'stock/eboot.bin'))
+                 lambda: pkg('pkg_extractfile', config['update_pkg'], 'eboot.bin', 'stock/eboot.bin'))
             eboot_override = check_stock_eboot_sha256(
                 sha256(work / 'stock/eboot.bin'), profile()['eboot_sha256'],
                 allow_eboot_sha256=resolved_eboot_override or None,
@@ -388,7 +399,7 @@ def build(values, evidence, distro=None, compile_only=False, *,
              str(values['update_pkg']) + ':Sc0', metadata], cwd=values['packager'].parent,
             log=work / 'logs/extract-metadata.log')
         if package_mode == 'app':
-            pkg('pkg_extractfile', config['update_linux'], 'sce_sys/keystone', 'stock/keystone')
+            pkg('pkg_extractfile', config['update_pkg'], 'sce_sys/keystone', 'stock/keystone')
             keystone_bytes = (work / 'stock/keystone').read_bytes()
             if len(keystone_bytes) != 96 or not keystone_bytes.startswith(b'keystone'):
                 raise RuntimeError('Extracted sce_sys/keystone is invalid or truncated.')

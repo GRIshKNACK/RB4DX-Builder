@@ -11,7 +11,7 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
-from ..common import ROOT, environment, linux_path, profile, read_json, sha256, wsl, write_json
+from ..common import PKGTOOL_EXE, ROOT, environment, pkgtool_command, profile, read_json, sha256, write_json
 from ..inputs import inspect_bundle, read_pkg_sfo, stage_assets
 from ..pipeline import format_pkgtool_error
 from ..setup import resolve_wsl_distro
@@ -334,10 +334,24 @@ def run_fast_nightly_repack(*, pkg_info, deluxe_path, packager_path, distro=None
     return dest
 
 
+def _require_native_pkgtool(exe=None):
+    binary = Path(exe) if exe is not None else PKGTOOL_EXE
+    if not binary.is_file():
+        raise RuntimeError(f'PkgTool.Local.exe missing at {binary}. Run setup first.')
+    return binary
+
+
+def _native_env(distro=None):
+    env = os.environ.copy()
+    env['PYTHONUTF8'] = '1'
+    if distro and str(distro).strip():
+        env['RB4DX_WSL_DISTRO'] = str(distro).strip()
+    return env
+
+
 def run_universal_merge(*, base_pkg, update_pkg, packager_path, distro=None,
                         log_cb=None, step_cb=None, cancel_check=None):
     """Merge ANY valid PS4 Base (gd) + Update (gp) fPKG pair into a standalone pkg_ps4_app."""
-    distro = resolve_wsl_distro(distro)
     def log(msg):
         if log_cb:
             log_cb(msg)
@@ -345,9 +359,7 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path, distro=None,
     packager_path = Path(packager_path).resolve()
     if not packager_path.is_file():
         raise RuntimeError(f'orbis-pub-cmd.exe not found: {packager_path}')
-    pkgtool = ROOT / '.cache/pkgtool/PkgTool.Local.dll'
-    if not pkgtool.is_file():
-        raise RuntimeError('PkgTool.Local.dll missing in .cache/pkgtool/. Run setup first.')
+    pkgtool = _require_native_pkgtool()
 
     stage_mod = _load_core_module('gui_stage_pkg', 'core/static/stage_package.py')
     fix_playgo = _load_core_module('gui_fix_playgo_u', 'core/static/fix_playgo.py')
@@ -366,16 +378,14 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path, distro=None,
     for d in (stage, upd_tmp, archive_meta, pkg_tmp, out_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    env = environment(distro)
+    env = _native_env(distro)
 
     if step_cb:
         step_cb(1, 6, f'Extracting Base PKG ({base_pkg.path.name})...')
     log(f'1/6 · Extracting Base ({base_pkg.path.name})...')
     _stream_subprocess(
-        ['wsl', '-d', distro, '--cd', str(ROOT), '--exec',
-         'dotnet', '.cache/pkgtool/PkgTool.Local.dll', 'pkg_extract',
-         linux_path(base_pkg.path, distro), linux_path(stage, distro)],
-        env=env, log_cb=log_cb, cancel_check=cancel_check,
+        pkgtool_command('pkg_extract', str(base_pkg.path), str(stage), exe=pkgtool),
+        cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
     )
 
     keystone_backup = None
@@ -387,10 +397,8 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path, distro=None,
         step_cb(2, 6, f'Extracting & overlaying Update PKG ({update_pkg.path.name})...')
     log(f'2/6 · Extracting Update ({update_pkg.path.name}) and overlaying files...')
     _stream_subprocess(
-        ['wsl', '-d', distro, '--cd', str(ROOT), '--exec',
-         'dotnet', '.cache/pkgtool/PkgTool.Local.dll', 'pkg_extract',
-         linux_path(update_pkg.path, distro), linux_path(upd_tmp, distro)],
-        env=env, log_cb=log_cb, cancel_check=cancel_check,
+        pkgtool_command('pkg_extract', str(update_pkg.path), str(upd_tmp), exe=pkgtool),
+        cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
     )
     for src_file in upd_tmp.rglob('*'):
         if not src_file.is_file():
@@ -494,7 +502,6 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
                      keep_redundant_files=False,
                      log_cb=None, step_cb=None, cancel_check=None):
     """Unified entry point called from Tab 1 / Tab 2 background WorkerThread."""
-    resolved_distro = resolve_wsl_distro(distro)
     pair = classify_game_pkgs(pkgs)
     if pair.kind in ('empty', 'invalid'):
         raise RuntimeError(pair.error or 'No valid game PKG selected.')
@@ -506,11 +513,13 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path, distro=None,
             base_pkg=pair.base_pkg,
             update_pkg=pair.update_pkg,
             packager_path=packager_path,
-            distro=resolved_distro,
+            distro=distro,
             log_cb=log_cb,
             step_cb=step_cb,
             cancel_check=cancel_check,
         )
+
+    resolved_distro = resolve_wsl_distro(distro)
 
     if not deluxe_path or not Path(deluxe_path).exists():
         raise RuntimeError('Select or download a RB4DX Deluxe ZIP / folder first.')
@@ -611,7 +620,6 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path, distro
                                  keep_staging_cache=False, replace_in_place=False,
                                  log_cb=None, step_cb=None, cancel_check=None):
     """Asset-only Nightly repack on an already-built RB4DX standalone PKG (skips eboot.bin recompile)."""
-    distro = resolve_wsl_distro(distro)
     def log(msg):
         if log_cb:
             log_cb(msg)
@@ -624,9 +632,7 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path, distro
     packager_path = Path(packager_path).resolve()
     if not packager_path.is_file():
         raise RuntimeError(f'orbis-pub-cmd.exe not found: {packager_path}')
-    pkgtool = ROOT / '.cache/pkgtool/PkgTool.Local.dll'
-    if not pkgtool.is_file():
-        raise RuntimeError('PkgTool.Local.dll missing in .cache/pkgtool/. Run setup first.')
+    pkgtool = _require_native_pkgtool()
 
     stage_mod = _load_core_module('gui_stage_repack', 'core/static/stage_package.py')
     fix_playgo = _load_core_module('gui_fix_playgo_repack', 'core/static/fix_playgo.py')
@@ -639,7 +645,7 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path, distro
     out_dir = work / 'out'
     for d in (stage, assets_dir, archive_meta, pkg_tmp, out_dir):
         d.mkdir(parents=True, exist_ok=True)
-    env = environment(distro)
+    env = _native_env(distro)
 
     try:
         if step_cb:
@@ -658,10 +664,8 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path, distro
             step_cb(2, 6, 'Extracting existing RB4DX PKG (keeping patched eboot.bin)...')
         log(f'2/6 · Extracting {pkg_info.path.name} (skipping eboot.bin recompile)...')
         _stream_subprocess(
-            ['wsl', '-d', distro, '--cd', str(ROOT), '--exec',
-             'dotnet', '.cache/pkgtool/PkgTool.Local.dll', 'pkg_extract',
-             linux_path(pkg_info.path, distro), linux_path(stage, distro)],
-            env=env, log_cb=log_cb, cancel_check=cancel_check,
+            pkgtool_command('pkg_extract', str(pkg_info.path), str(stage), exe=pkgtool),
+            cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
         )
 
         if step_cb:

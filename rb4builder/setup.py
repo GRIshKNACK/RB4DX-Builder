@@ -1,18 +1,120 @@
 from pathlib import Path, PurePosixPath
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import urllib.request
-from .common import ROOT, LOCK, read_json, run, sha256, wsl, write_json
+from .common import (
+    LOCK, PKGTOOL_DIR, PKGTOOL_EXE, ROOT,
+    pkgtool_command, read_json, run, sha256, wsl, write_json,
+)
 
 PREFERRED_UBUNTU_DISTROS = ('Ubuntu-24.04', 'Ubuntu-22.04', 'Ubuntu')
 WSL_INSTALL_HINT = (
     'No Ubuntu WSL distribution is installed. Install Ubuntu 24.04 in an elevated PowerShell with:\n'
     '  wsl --install -d Ubuntu-24.04'
 )
+DOTNET_INSTALL_HINT = (
+    'Windows .NET 8+ SDK is required to build native PkgTool.Local.exe.\n'
+    'Install the .NET 8 SDK on Windows with:\n'
+    '  winget install Microsoft.DotNet.SDK.8\n'
+    'and reopen PowerShell.'
+)
+NUGET_V3_SOURCE = 'https://api.nuget.org/v3/index.json'
+PKGTOOL_REQUIRED_VERBS = (
+    'pkg_extractfile',
+    'pkg_recovergame',
+    'pkg_restorenpbind',
+    'pkg_verifyfiles',
+)
+
+
+def parse_dotnet_major(version_text):
+    """Parse major version integer from `dotnet --version` output (e.g. '8.0.404' -> 8)."""
+    first_line = str(version_text or '').strip().splitlines()
+    if not first_line:
+        return None
+    match = re.match(r'^(\d+)\.\d+', first_line[0].strip())
+    return int(match.group(1)) if match else None
+
+
+def detect_windows_dotnet_sdk(cwd=ROOT):
+    """Verify the Windows host has a .NET 8+ SDK installed and return its version string."""
+    options = {'cwd': str(cwd), 'stdout': subprocess.PIPE, 'stderr': subprocess.STDOUT}
+    if os.name == 'nt':
+        options['creationflags'] = subprocess.CREATE_NO_WINDOW
+    try:
+        result = subprocess.run(['dotnet', '--version'], **options)
+    except FileNotFoundError as exc:
+        raise RuntimeError(DOTNET_INSTALL_HINT) from exc
+    output = (result.stdout or b'').decode('utf-8', errors='replace').strip()
+    if result.returncode != 0:
+        detail = f'\ndotnet --version failed (exit code {result.returncode}):\n{output}' if output else ''
+        raise RuntimeError(DOTNET_INSTALL_HINT + detail)
+    version = output.splitlines()[0].strip() if output else ''
+    major = parse_dotnet_major(version)
+    if major is None or major < 8:
+        raise RuntimeError(
+            f'Windows .NET 8+ SDK is required (found {version or "unknown"}).\n'
+            f'{DOTNET_INSTALL_HINT}'
+        )
+    return version
+
+
+def verify_pkgtool_native(exe=None):
+    """Verify the native Windows PkgTool.Local.exe runs directly on Windows and exposes patched verbs."""
+    binary = Path(exe) if exe is not None else PKGTOOL_EXE
+    if not binary.is_file():
+        raise RuntimeError(f'Native PkgTool.Local.exe was not produced at: {binary}')
+    help_text = run(pkgtool_command('--help', exe=binary), cwd=binary.parent, capture=True)
+    missing = [verb for verb in PKGTOOL_REQUIRED_VERBS if verb not in help_text]
+    if 'Usage:' not in help_text or missing:
+        raise RuntimeError(
+            f'Native PkgTool.Local.exe verification failed at {binary} '
+            f'(missing verbs: {", ".join(missing) or "usage header"}).'
+        )
+    return help_text
+
+
+def build_pkgtool_native(library=None, output=None, log=None, dotnet_version=None):
+    """Publish PkgTool.Local natively for win-x64 into .cache/tools/pkgtool-win-x64/ and verify it."""
+    library = Path(library) if library is not None else (ROOT / '.cache/liborbispkg')
+    output = Path(output) if output is not None else PKGTOOL_DIR
+    log = Path(log) if log is not None else (ROOT / '.cache/setup-dotnet.log')
+    output.mkdir(parents=True, exist_ok=True)
+    major = parse_dotnet_major(dotnet_version) if dotnet_version else None
+
+    base_args = [
+        'dotnet', 'publish', 'PkgTool.Local.csproj',
+        '-c', 'Release', '-r', 'win-x64',
+    ]
+    tail_args = ['-o', str(output), '--nologo', '-v', 'quiet', '/p:WarningLevel=0']
+    attempts = [
+        base_args + ['--self-contained', 'true', '/p:PublishSingleFile=true',
+                     '--source', NUGET_V3_SOURCE] + tail_args,
+        base_args + ['--self-contained', 'true', '/p:PublishSingleFile=true'] + tail_args,
+        base_args + ['--self-contained', 'true', '--source', NUGET_V3_SOURCE] + tail_args,
+        base_args + ['--self-contained', 'false']
+        + ([f'/p:TargetFramework=net{major}.0'] if major and major > 8 else [])
+        + tail_args,
+    ]
+    last_error = None
+    for cmd in attempts:
+        try:
+            run(cmd, cwd=library, log=log)
+            last_error = None
+            break
+        except RuntimeError as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+
+    exe = output / 'PkgTool.Local.exe'
+    verify_pkgtool_native(exe)
+    return exe
 
 
 def parse_wsl_distro_list(raw):
@@ -146,19 +248,20 @@ def install(distro=None, skip_system_packages=False):
         raise RuntimeError('Python 3.11 or later is required.')
     if not shutil.which('git'):
         raise RuntimeError('Install Git for Windows and reopen PowerShell.')
+    windows_dotnet = detect_windows_dotnet_sdk()
+    print(f'Using Windows .NET SDK: {windows_dotnet}', flush=True)
     distro = resolve_wsl_distro(distro)
     print(f'Using WSL distribution: {distro}', flush=True)
     wsl(distro, 'true', capture=True)
     if not skip_system_packages:
-        print('Preparing compilers and .NET 8 in WSL (sudo may prompt for your password)...', flush=True)
+        print('Preparing Clang 18 compilers in WSL (sudo may prompt for your password)...', flush=True)
         wsl(distro, 'sudo', 'apt-get', 'update', interactive=True)
-        wsl(distro, 'sudo', 'apt-get', 'install', '-y', 'clang-18', 'lld-18', 'dotnet-sdk-8.0', interactive=True)
+        wsl(distro, 'sudo', 'apt-get', 'install', '-y', 'clang-18', 'lld-18', interactive=True)
     versions = {name: wsl(distro, executable, '--version', capture=True)
-                for name, executable in (('clang', 'clang-18'), ('lld', 'ld.lld-18'), ('dotnet', 'dotnet'))}
+                for name, executable in (('clang', 'clang-18'), ('lld', 'ld.lld-18'))}
     if '18.' not in versions['clang'].splitlines()[0]:
         raise RuntimeError('Compiler must be Clang 18.')
-    if not versions['dotnet'].startswith('8.'):
-        raise RuntimeError('Select a .NET 8 SDK in WSL; found ' + versions['dotnet'])
+    versions['dotnet'] = windows_dotnet
     lock = read_json(LOCK)
     for name, source in lock['repositories'].items():
         print(f'Preparing {name} at {source["commit"][:12]}...', flush=True)
@@ -181,12 +284,15 @@ def install(distro=None, skip_system_packages=False):
             raise RuntimeError('Modified dependency file content does not match expected SHA256: ' + name)
     shutil.copyfile(ROOT / 'patches/PkgTool.Local.csproj', library / 'PkgTool.Local.csproj')
     sysroot(lock['sysroot'])
-    output = ROOT / '.cache/pkgtool'
-    output.mkdir(exist_ok=True)
-    wsl(distro, 'dotnet', 'build', 'PkgTool.Local.csproj', '-c', 'Release', '-o', '../pkgtool',
-        '--nologo', '-v', 'quiet', '/p:WarningLevel=0', cwd=library,
-        log=ROOT / '.cache/setup-dotnet.log')
+    print('Publishing native Windows PkgTool.Local.exe (win-x64)...', flush=True)
+    pkgtool_binary = build_pkgtool_native(
+        library=library,
+        output=PKGTOOL_DIR,
+        log=ROOT / '.cache/setup-dotnet.log',
+        dotnet_version=windows_dotnet,
+    )
     write_json(ROOT / '.cache/setup.json', {'distro': distro, 'versions': versions,
+               'pkgtool_exe': str(pkgtool_binary),
                'dependencies_lock_sha256': sha256(LOCK),
                'liborbispkg_patch_sha256': sha256(patch)})
     print('Dependencies ready. Nothing was installed on the console.', flush=True)

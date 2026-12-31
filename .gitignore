@@ -8,6 +8,7 @@ tools/**
 .venv/
 dist/
 build-config.json
+.gui-settings.json
 *.local.json
 __pycache__/
 *.py[cod]

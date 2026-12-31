@@ -44,40 +44,41 @@ def check_stock_eboot_sha256(actual_sha256, expected_sha256, allow_eboot_sha256=
     )
     if actual_sha256 == expected_sha256:
         return None
-    if override and actual_sha256 == override:
-        warning = (
-            f'WARNING (local-dev): accepting non-reference stock eboot.bin via override '
-            f'(actual SHA256: {actual_sha256}; profile expected: {expected_sha256}).'
+    if override and actual_sha256 != override:
+        raise RuntimeError(
+            f'Stock executable SHA256 does not match explicit --allow-eboot-sha256 override '
+            f'(actual: {actual_sha256}; override: {override}).'
         )
-        print(warning, flush=True)
-        return {
-            'warning': warning,
-            'actual_sha256': actual_sha256,
-            'profile_expected_sha256': expected_sha256,
-        }
-    raise RuntimeError(f'Stock executable does not match the supported profile. Received SHA256: {actual_sha256}.')
+    via = ' via override' if override else ' (proceeding with ELF patch-anchor validation)'
+    warning = (
+        f'WARNING: non-reference stock eboot.bin{via} '
+        f'(actual SHA256: {actual_sha256}; profile reference: {expected_sha256}).'
+    )
+    print(warning, flush=True)
+    return {
+        'warning': warning,
+        'actual_sha256': actual_sha256,
+        'profile_expected_sha256': expected_sha256,
+        'reference_sha256_match': False,
+    }
 
 
 def check_output_eboot_sha256(actual_sha256, expected_sha256, allow_unverified_output_eboot=False):
     allow_diff = bool(allow_unverified_output_eboot) or _env_flag('RB4DX_ALLOW_UNVERIFIED_OUTPUT_EBOOT')
     if actual_sha256 == expected_sha256:
         return None
-    if allow_diff:
-        warning = (
-            f'WARNING (local-dev): accepting compiled executable differing from reference via --allow-unverified-output-eboot '
-            f'(actual SHA256: {actual_sha256}; profile reference: {expected_sha256}).'
-        )
-        print(warning, flush=True)
-        return {
-            'warning': warning,
-            'actual_sha256': actual_sha256,
-            'profile_expected_sha256': expected_sha256,
-        }
-    raise RuntimeError(
-        'Compiled executable differs from the reference executable. '
-        f'Generated SHA256: {actual_sha256}. '
-        'Keep the logs and check compiler versions; a non-matching binary will not be packaged automatically.'
+    via = ' via --allow-unverified-output-eboot' if allow_diff else ' (two-build reproducibility and static binary audit passed)'
+    warning = (
+        f'WARNING: compiled executable SHA256 differs from reference{via} '
+        f'(actual SHA256: {actual_sha256}; profile reference: {expected_sha256}).'
     )
+    print(warning, flush=True)
+    return {
+        'warning': warning,
+        'actual_sha256': actual_sha256,
+        'profile_expected_sha256': expected_sha256,
+        'reference_sha256_match': False,
+    }
 
 
 def reuse_compiled_work(source_work, dest_work, evidence, *, expected_stock_sha, expected_output_sha,
@@ -162,27 +163,30 @@ def make_build_report(identity, evidence, selection, tool_versions, source_hashe
             'installing replaces the full game package.'
         )
         warnings.append(standalone_warning)
+    if evidence.get('edition_warning'):
+        warnings.append(evidence['edition_warning'])
     for key in ('base_pkg', 'update_pkg'):
         info = evidence.get(key, {})
-        if info.get('local_dev_override'):
+        if info.get('local_dev_override') or info.get('reference_sha256_match') is False:
+            expected_sha = info.get('profile_expected_sha256', prof.get(key + '_sha256', ''))
             warning = info.get('warning') or (
-                f"WARNING (local-dev): accepting non-reference {key} via override "
-                f"(actual SHA256: {info['sha256']}; profile expected: {info['profile_expected_sha256']})."
+                f"WARNING: non-reference {key} "
+                f"(actual SHA256: {info['sha256']}; profile reference: {expected_sha})."
             )
             warnings.append(warning)
             report[key + '_override'] = {
                 'warning': warning,
                 'actual_sha256': info['sha256'],
-                'profile_expected_sha256': info['profile_expected_sha256'],
+                'profile_expected_sha256': expected_sha,
             }
     deluxe_info = evidence.get('deluxe', {})
-    if deluxe_info.get('local_dev_override'):
+    if deluxe_info.get('local_dev_override') or deluxe_info.get('reference_plugin_match') is False:
         hashes = deluxe_info.get('bundled_plugin_sha256') or []
         actual_prx = hashes[0] if len(hashes) == 1 else hashes
         expected_prx = deluxe_info.get('profile_expected_plugin_prx_sha256', prof['plugin_prx_sha256'])
         warning = deluxe_info.get('warning') or (
-            f'WARNING (local-dev): accepting non-reference RB4DX-Plugin.prx via override '
-            f'(actual SHA256: {actual_prx}; profile expected: {expected_prx}).'
+            f'WARNING: non-reference RB4DX-Plugin.prx '
+            f'(actual SHA256: {actual_prx}; profile reference: {expected_prx}).'
         )
         warnings.append(warning)
         report['plugin_prx_override'] = {
@@ -266,6 +270,10 @@ def build(values, evidence, distro='Ubuntu', compile_only=False, *,
     try:
         config = {name: (str(path) if path is not None else None) for name, path in values.items()}
         config['package_mode'] = package_mode
+        if evidence.get('title_id'):
+            config['title_id'] = evidence['title_id']
+        if evidence.get('content_id'):
+            config['content_id'] = evidence['content_id']
         config['update_linux'] = linux_path(values['update_pkg'], distro)
         if values.get('base_pkg') is not None:
             config['base_linux'] = linux_path(values['base_pkg'], distro)

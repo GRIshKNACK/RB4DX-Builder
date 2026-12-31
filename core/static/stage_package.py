@@ -37,15 +37,15 @@ def prune_disallowed_sce_sys(stage_dir,archive_dir,package_mode='patch'):
     return moved
 
 
-def build_gp4_create_command(tool,project,base_pkg=None,package_mode='patch'):
+def build_gp4_create_command(tool,project,base_pkg=None,package_mode='patch',content_id='UP8802-CUSA02084_00-ROCKBAND4PS40000'):
     if package_mode=='app':
         return [str(tool),'gp4_proj_create','--volume_type','pkg_ps4_app',
-                '--volume_ts','2021-11-27 06:00:00','--content_id','UP8802-CUSA02084_00-ROCKBAND4PS40000',
+                '--volume_ts','2021-11-27 06:00:00','--content_id',content_id,
                 '--passcode','0'*32,'--storage_type','digital50',
                 '--c_date','2021-11-27',str(project)]
     assert base_pkg,'pkg_ps4_patch requires base_pkg'
     return [str(tool),'gp4_proj_create','--volume_type','pkg_ps4_patch',
-            '--volume_ts','2021-11-27 06:00:00','--content_id','UP8802-CUSA02084_00-ROCKBAND4PS40000',
+            '--volume_ts','2021-11-27 06:00:00','--content_id',content_id,
             '--passcode','0'*32,'--storage_type','digital25','--app_path',str(base_pkg),
             '--c_date','2021-11-27',str(project)]
 
@@ -95,7 +95,8 @@ def main():
     project=ROOT/'staging/RB4DX-static.gp4'
     if not project.exists():
         base=Path(config['base_pkg']) if config.get('base_pkg') else None
-        subprocess.run(build_gp4_create_command(tool,project,base_pkg=base,package_mode=package_mode),
+        content_id=config.get('content_id','UP8802-CUSA02084_00-ROCKBAND4PS40000')
+        subprocess.run(build_gp4_create_command(tool,project,base_pkg=base,package_mode=package_mode,content_id=content_id),
                        cwd=tool.parent,check=True)
     log=bytearray()
     for entry in sorted(stage.iterdir()):

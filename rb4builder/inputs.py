@@ -8,6 +8,23 @@ import struct
 import zipfile
 from .common import ROOT, LOCK, profile, read_json, sha256
 
+SUPPORTED_EDITIONS = {
+    'UP8802-CUSA02084_00-ROCKBAND4PS40000': {
+        'title_id': 'CUSA02084',
+        'content_id': 'UP8802-CUSA02084_00-ROCKBAND4PS40000',
+        'region': 'US',
+    },
+    'EP8802-CUSA02901_00-ROCKBAND4PS40000': {
+        'title_id': 'CUSA02901',
+        'content_id': 'EP8802-CUSA02901_00-ROCKBAND4PS40000',
+        'region': 'EU',
+    },
+}
+
+
+def detect_supported_edition(content_id):
+    return SUPPORTED_EDITIONS.get(str(content_id or '').strip())
+
 
 def _parse_sha256_override(value, label):
     if value is None:
@@ -138,26 +155,31 @@ def inspect_bundle(source, allow_plugin_prx_sha256=None):
         else _parse_sha256_override(os.environ.get('RB4DX_ALLOW_PLUGIN_PRX_SHA256'), 'RB4DX_ALLOW_PLUGIN_PRX_SHA256')
     )
     mismatched = [value for value in plugin_hashes if value != expected_plugin]
-    if mismatched and not (prx_override and all(value == prx_override for value in mismatched)):
+    if mismatched and prx_override and not all(value == prx_override for value in mismatched):
         raise ValueError(
-            'This bundle contains a different RB4DX-Plugin.prx '
-            f'(received SHA256: {", ".join(mismatched)}). '
-            'The current adapter only supports the plugin pinned in the profile and cannot automatically integrate another revision.'
+            'Bundled RB4DX-Plugin.prx SHA256 does not match the explicit --allow-plugin-prx-sha256 override '
+            f'(received SHA256: {", ".join(mismatched)}; override: {prx_override}).'
         )
     result = {'prefix': prefix, 'asset_count': len(assets), 'asset_bytes': sum(size for _, size in assets),
               'bundled_plugin_sha256': plugin_hashes,
-              'plugin_evidence': 'reference PRX matched' if plugin_hashes else 'assets only; required plugin revision not established by the bundle'}
+              'reference_plugin_match': not mismatched,
+              'plugin_evidence': 'reference PRX matched' if (plugin_hashes and not mismatched) else (
+                  'assets only; required plugin revision not established by the bundle' if not plugin_hashes
+                  else 'non-reference PRX detected; compiled code still uses pinned plugin commit'
+              )}
     if mismatched:
+        via = ' via override' if prx_override else ''
         warning = (
-            f'WARNING (local-dev): accepting non-reference RB4DX-Plugin.prx via override '
-            f'(actual SHA256: {", ".join(mismatched)}; profile expected: {expected_plugin}); '
+            f'WARNING: non-reference RB4DX-Plugin.prx accepted{via} '
+            f'(actual SHA256: {", ".join(mismatched)}; profile reference: {expected_plugin}); '
             'compiled code will still use the plugin commit pinned in the profile.'
         )
         print(warning, flush=True)
-        result['local_dev_override'] = True
         result['profile_expected_plugin_prx_sha256'] = expected_plugin
         result['warning'] = warning
-        result['plugin_evidence'] = 'local-dev PRX override matched; compiled code still uses pinned plugin commit'
+        if prx_override:
+            result['local_dev_override'] = True
+            result['plugin_evidence'] = 'local-dev PRX override matched; compiled code still uses pinned plugin commit'
     return result
 
 
@@ -236,46 +258,77 @@ def preflight(values, allow_base_sha256=None, allow_update_sha256=None,
     }
     if standalone:
         pkg_checks = (('update_pkg', '02.21 standalone full-app'),)
-        expected_sfo = {
-            'update_pkg': {'TITLE_ID': expected['title_id'], 'CATEGORY': 'gd', 'VERSION': expected['app_version']},
-        }
     else:
         pkg_checks = (('base_pkg', '01.00'), ('update_pkg', '02.21'))
-        expected_sfo = {
-            'base_pkg': {'TITLE_ID': expected['title_id'], 'CATEGORY': 'gd', 'APP_VER': expected['base_version']},
-            'update_pkg': {'TITLE_ID': expected['title_id'], 'CATEGORY': 'gp', 'APP_VER': expected['app_version']},
-        }
+    detected_edition = None
     for key, version in pkg_checks:
         path = values[key]
         print(f'Checking Rock Band 4 {version}: {path.name}...', flush=True)
         with path.open('rb') as stream:
             header = stream.read(0x438)
-        if len(header) < 0x438 or header[:4] != b'\x7fCNT' or header[0x40:0x64].decode(errors='replace') != expected['content_id']:
-            raise ValueError(f'{path.name} is not a PKG for the expected US CUSA02084 edition.')
+        if len(header) < 0x438 or header[:4] != b'\x7fCNT':
+            raise ValueError(f'{path.name} is not a valid PS4 PKG (invalid or truncated \\x7fCNT header).')
+        hdr_cid = header[0x40:0x64].split(b'\x00', 1)[0].decode(errors='replace')
+        edition = detect_supported_edition(hdr_cid)
+        if edition is None:
+            raise ValueError(
+                f'{path.name} has unsupported Content ID {hdr_cid!r}; '
+                'expected Rock Band 4 US (CUSA02084) or EU (CUSA02901).'
+            )
+        if detected_edition is None:
+            detected_edition = edition
+        elif edition['title_id'] != detected_edition['title_id']:
+            raise ValueError(
+                f'{path.name} Title ID ({edition["title_id"]}) does not match base/update edition ({detected_edition["title_id"]}).'
+            )
+
         digest = sha256(path)
         expected_digest = expected[key + '_sha256']
         override_digest = overrides[key]
-        overridden = bool(override_digest) and digest != expected_digest and digest == override_digest
-        if digest != expected_digest and not overridden:
+        if override_digest and digest != expected_digest and digest != override_digest:
             raise ValueError(
-                f'{key} SHA256 is not supported by this profile. Received SHA256: {digest}. '
-                'Your file was not modified; see docs/COMPATIBILITY.md.'
+                f'{key} SHA256 does not match the explicit override '
+                f'(received SHA256: {digest}; override: {override_digest}).'
             )
-        entry = {'size': path.stat().st_size, 'sha256': digest}
-        if overridden:
+        is_reference_match = (digest == expected_digest and edition['title_id'] == expected['title_id'])
+        overridden = bool(override_digest) and not is_reference_match and digest == override_digest
+        entry = {
+            'size': path.stat().st_size,
+            'sha256': digest,
+            'title_id': edition['title_id'],
+            'content_id': edition['content_id'],
+            'reference_sha256_match': is_reference_match,
+        }
+        if not is_reference_match:
+            via = ' via override' if overridden else ' (non-reference dump)'
             warning = (
-                f'WARNING (local-dev): accepting non-reference {key} via override '
-                f'(actual SHA256: {digest}; profile expected: {expected_digest}).'
+                f'WARNING: {key} SHA256 differs from the reference profile{via} '
+                f'(actual SHA256: {digest}; profile reference: {expected_digest}).'
             )
             print(warning, flush=True)
-            entry['local_dev_override'] = True
             entry['profile_expected_sha256'] = expected_digest
             entry['warning'] = warning
+            if overridden:
+                entry['local_dev_override'] = True
+
         sfo = read_pkg_sfo(path)
         if sfo is not None:
             summary = {field: sfo.get(field) for field in ('TITLE_ID', 'CATEGORY', 'APP_VER', 'VERSION') if field in sfo}
             entry['sfo'] = summary
-            req = expected_sfo[key]
+            # Title ID in PARAM_SFO must ALWAYS match the supported edition in header (never overridable)
+            sfo_tid = summary.get('TITLE_ID')
+            if sfo_tid != edition['title_id']:
+                raise ValueError(
+                    f'{key} PARAM_SFO TITLE_ID={sfo_tid!r} does not match PKG header edition {edition["title_id"]!r}.'
+                )
+            req = (
+                {'CATEGORY': 'gd', 'VERSION': expected['app_version']}
+                if standalone else (
+                    {'CATEGORY': 'gd', 'APP_VER': expected['base_version']}
+                    if key == 'base_pkg' else
+                    {'CATEGORY': 'gp', 'APP_VER': expected['app_version']}
+                )
+            )
             mismatches = [f"{field}={summary.get(field)!r} (expected {req[field]!r})"
                           for field in req if summary.get(field) != req[field]]
             if mismatches:
@@ -297,6 +350,18 @@ def preflight(values, allow_base_sha256=None, allow_update_sha256=None,
                 entry['sfo_mismatch_override'] = True
                 entry['sfo_warning'] = sfo_warning
         evidence[key] = entry
+    if detected_edition is not None:
+        evidence['title_id'] = detected_edition['title_id']
+        evidence['content_id'] = detected_edition['content_id']
+        evidence['region'] = detected_edition['region']
+        if detected_edition['title_id'] != expected['title_id']:
+            ed_warning = (
+                f'WARNING: building for {detected_edition["region"]} edition {detected_edition["title_id"]} '
+                f'(reference hardware validation was recorded on {expected["title_id"]}); '
+                'ELF patch anchors will still be strictly verified.'
+            )
+            print(ed_warning, flush=True)
+            evidence['edition_warning'] = ed_warning
     if not standalone:
         base_sfo = evidence['base_pkg'].get('sfo') or {}
         update_sfo = evidence['update_pkg'].get('sfo') or {}

@@ -144,10 +144,24 @@ class BundleInputTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate'):
             inspect_bundle(archive)
 
-    def test_different_plugin_is_not_silently_replaced_by_pinned_source(self):
-        archive = self.archive([('Deluxe-GoldHEN/plugins/RB4DX-Plugin.prx', b'other revision')])
-        with self.assertRaisesRegex(ValueError, 'different RB4DX-Plugin'):
-            inspect_bundle(archive)
+    def test_different_plugin_warns_and_keeps_pinned_source_without_staging_prx(self):
+        alt_prx = b'other revision'
+        alt_sha = hashlib.sha256(alt_prx).hexdigest()
+        archive = self.archive([('Deluxe-GoldHEN/plugins/RB4DX-Plugin.prx', alt_prx)])
+        stdout = io.StringIO()
+        with patch('sys.stdout', stdout):
+            report = inspect_bundle(archive)
+        self.assertFalse(report['reference_plugin_match'])
+        self.assertEqual(report['bundled_plugin_sha256'], [alt_sha])
+        self.assertEqual(report['profile_expected_plugin_prx_sha256'], profile()['plugin_prx_sha256'])
+        self.assertIn(alt_sha, report['warning'])
+        self.assertIn('plugin commit pinned in the profile', report['warning'])
+        self.assertIn('WARNING', stdout.getvalue())
+        destination = self.root / 'assets'
+        with patch('sys.stdout', io.StringIO()):
+            manifest, _ = stage_assets(archive, destination)
+        self.assertFalse(any(name.endswith('.prx') for name in manifest))
+        self.assertFalse(any(p.suffix == '.prx' for p in destination.rglob('*')))
 
     def test_existing_staging_cannot_mix_assets_from_two_versions(self):
         archive = self.archive()
@@ -268,9 +282,71 @@ class BasePkgOverridePreflightTests(unittest.TestCase):
         header[0x40:0x40 + len(cid)] = cid
         return bytes(header) + payload
 
-    def test_preflight_rejects_mismatched_base_pkg_by_default(self):
-        with self.assertRaisesRegex(ValueError, self.base_sha):
-            preflight(self.values)
+    def test_preflight_allows_non_reference_base_pkg_with_warning(self):
+        stdout = io.StringIO()
+        with patch('sys.stdout', stdout):
+            evidence = preflight(self.values)
+        base_evidence = evidence['base_pkg']
+        self.assertEqual(base_evidence['sha256'], self.base_sha)
+        self.assertFalse(base_evidence['reference_sha256_match'])
+        self.assertNotIn('local_dev_override', base_evidence)
+        self.assertEqual(base_evidence['profile_expected_sha256'], self.test_profile['base_pkg_sha256'])
+        self.assertIn(self.base_sha, base_evidence['warning'])
+        self.assertIn('WARNING', stdout.getvalue())
+        report = pipeline.make_build_report(
+            identity='20261230T000000Z-dropin01',
+            evidence=evidence,
+            selection=evidence['deluxe'],
+            tool_versions={'distro': 'Ubuntu-24.04'},
+            source_hashes={'builder.py': 'b' * 64},
+            compiled={'output_sha256': 'c' * 64},
+            verification={'path': 'ignored', 'sha256': 'd' * 64},
+            lock_sha256='e' * 64,
+        )
+        self.assertIn(base_evidence['warning'], report['warnings'])
+        self.assertEqual(report['base_pkg_override']['actual_sha256'], self.base_sha)
+
+    def test_preflight_accepts_drop_in_us_and_eu_v0221_dumps_without_sha_overrides(self):
+        for title_id, cid, region in (
+            ('CUSA02084', 'UP8802-CUSA02084_00-ROCKBAND4PS40000', 'US'),
+            ('CUSA02901', 'EP8802-CUSA02901_00-ROCKBAND4PS40000', 'EU'),
+        ):
+            with self.subTest(title_id=title_id):
+                base_sfo = _make_sfo({'TITLE_ID': title_id, 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'})
+                upd_sfo = _make_sfo({'TITLE_ID': title_id, 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'})
+                self.base_path.write_bytes(_make_pkg_with_entries(cid, [(0x1000, base_sfo)]))
+                self.update_path.write_bytes(_make_pkg_with_entries(cid, [(0x1000, upd_sfo)]))
+                alt_prx = f'drop-in-prx-{title_id}'.encode('ascii')
+                with zipfile.ZipFile(self.deluxe_path, 'w') as archive:
+                    archive.writestr('GoldHEN/RB4DX/ps4/config/rb_config.dta_dta_ps4', b'cfg')
+                    archive.writestr('GoldHEN/RB4DX/ps4/dx/overshell/menu.dta_dta_ps4', b'menu')
+                    archive.writestr('GoldHEN/plugins/RB4DX-Plugin.prx', alt_prx)
+                with patch('sys.stdout', io.StringIO()):
+                    evidence = preflight(self.values)
+                self.assertEqual(evidence['title_id'], title_id)
+                self.assertEqual(evidence['content_id'], cid)
+                self.assertEqual(evidence['region'], region)
+                self.assertFalse(evidence['base_pkg']['reference_sha256_match'])
+                self.assertFalse(evidence['update_pkg']['reference_sha256_match'])
+                self.assertFalse(evidence['deluxe']['reference_plugin_match'])
+                report = pipeline.make_build_report(
+                    identity=f'20261230T000000Z-{title_id.lower()}',
+                    evidence=evidence,
+                    selection=evidence['deluxe'],
+                    tool_versions={'distro': 'Ubuntu-24.04'},
+                    source_hashes={'builder.py': 'b' * 64},
+                    compiled={'output_sha256': 'c' * 64},
+                    verification={'path': 'ignored', 'sha256': 'd' * 64},
+                    lock_sha256='e' * 64,
+                )
+                self.assertIn('base_pkg_override', report)
+                self.assertIn('update_pkg_override', report)
+                self.assertIn('plugin_prx_override', report)
+                if title_id == 'CUSA02901':
+                    self.assertIn('edition_warning', evidence)
+                    self.assertIn(evidence['edition_warning'], report['warnings'])
+                else:
+                    self.assertNotIn('edition_warning', evidence)
 
     def test_preflight_accepts_matching_explicit_allow_base_sha256_argument(self):
         stdout = io.StringIO()
@@ -300,16 +376,40 @@ class BasePkgOverridePreflightTests(unittest.TestCase):
         bad_base = self._make_pkg(b'bad-header', magic=b'NOPE')
         self.base_path.write_bytes(bad_base)
         bad_sha = hashlib.sha256(bad_base).hexdigest()
-        with self.assertRaisesRegex(ValueError, 'CUSA02084'):
+        with self.assertRaisesRegex(ValueError, r'valid PS4 PKG|CNT'):
             preflight(self.values, allow_base_sha256=bad_sha)
+        # Truncated PKG header also fails hard
+        self.base_path.write_bytes(b'\x7fCNT' + b'\x00' * 16)
+        with self.assertRaisesRegex(ValueError, r'valid PS4 PKG|CNT'):
+            preflight(self.values)
 
-    def test_preflight_override_never_bypasses_update_pkg_hash(self):
+    def test_preflight_rejects_wrong_title_id_in_sfo_and_cross_region_mismatch(self):
+        # SFO TITLE_ID mismatch fails hard even with allow_sfo_mismatch=True
+        bad_sfo = _make_sfo({'TITLE_ID': 'CUSA99999', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'})
+        self.base_path.write_bytes(_make_pkg_with_entries(self.content_id, [(0x1000, bad_sfo)]))
+        with self.assertRaisesRegex(ValueError, 'TITLE_ID'):
+            preflight(self.values, allow_sfo_mismatch=True)
+
+        # Cross-region base (US) + update (EU) fails hard
+        us_sfo = _make_sfo({'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'})
+        eu_sfo = _make_sfo({'TITLE_ID': 'CUSA02901', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'})
+        self.base_path.write_bytes(_make_pkg_with_entries('UP8802-CUSA02084_00-ROCKBAND4PS40000', [(0x1000, us_sfo)]))
+        self.update_path.write_bytes(_make_pkg_with_entries('EP8802-CUSA02901_00-ROCKBAND4PS40000', [(0x1000, eu_sfo)]))
+        with self.assertRaisesRegex(ValueError, 'Title ID'):
+            preflight(self.values)
+
+    def test_preflight_non_reference_update_pkg_warns_and_rejects_conflicting_override(self):
         other_update = self._make_pkg(b'other-update-dump')
         self.update_path.write_bytes(other_update)
         other_update_sha = hashlib.sha256(other_update).hexdigest()
         with patch('rb4builder.inputs.profile', return_value={**self.test_profile, 'base_pkg_sha256': self.base_sha}):
+            with patch('sys.stdout', io.StringIO()):
+                evidence = preflight(self.values)
+            self.assertFalse(evidence['update_pkg']['reference_sha256_match'])
+            self.assertNotIn('local_dev_override', evidence['update_pkg'])
+            self.assertIn(other_update_sha, evidence['update_pkg']['warning'])
             with self.assertRaisesRegex(ValueError, other_update_sha):
-                preflight(self.values, allow_base_sha256=other_update_sha)
+                preflight(self.values, allow_update_sha256='0' * 64)
 
     def test_preflight_matching_profile_base_pkg_does_not_mark_override(self):
         matching_profile = {**self.test_profile, 'base_pkg_sha256': self.base_sha}
@@ -346,11 +446,14 @@ class BasePkgOverridePreflightTests(unittest.TestCase):
         self.assertTrue(evidence['update_pkg']['local_dev_override'])
         self.assertEqual(evidence['update_pkg']['sha256'], other_update_sha)
 
-    def test_preflight_rejects_malformed_or_cross_pkg_update_override(self):
+    def test_preflight_rejects_malformed_or_conflicting_update_override(self):
         with self.assertRaisesRegex(ValueError, '64'):
             preflight(self.values, allow_base_sha256=self.base_sha, allow_update_sha256='bad-sha')
-        # allow_update_sha256 must never bypass base_pkg
-        with self.assertRaisesRegex(ValueError, self.base_sha):
+        other_update = self._make_pkg(b'conflicting-update')
+        self.update_path.write_bytes(other_update)
+        other_sha = hashlib.sha256(other_update).hexdigest()
+        # Passing base_sha as allow_update_sha256 fails because update_pkg does not match it
+        with self.assertRaisesRegex(ValueError, other_sha):
             preflight(self.values, allow_update_sha256=self.base_sha)
 
     def test_preflight_still_rejects_invalid_update_pkg_header_even_with_override(self):
@@ -360,17 +463,26 @@ class BasePkgOverridePreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'CUSA02084'):
             preflight(self.values, allow_base_sha256=self.base_sha, allow_update_sha256=bad_sha)
 
-    def test_preflight_and_stage_assets_support_opt_in_plugin_prx_override(self):
+    def test_preflight_and_stage_assets_support_drop_in_and_opt_in_plugin_prx(self):
         alt_prx = b'alternate-deluxe-plugin-prx'
         alt_prx_sha = hashlib.sha256(alt_prx).hexdigest()
         with zipfile.ZipFile(self.deluxe_path, 'w') as archive:
             archive.writestr('GoldHEN/RB4DX/ps4/config/rb_config.dta_dta_ps4', b'cfg')
             archive.writestr('GoldHEN/RB4DX/ps4/dx/overshell/menu.dta_dta_ps4', b'menu')
             archive.writestr('GoldHEN/plugins/RB4DX-Plugin.prx', alt_prx)
-        with self.assertRaisesRegex(ValueError, 'different RB4DX-Plugin'):
-            preflight(self.values, allow_base_sha256=self.base_sha)
+        # Drop-in non-reference PRX proceeds with explicit warning without needing an override flag
+        stdout_dropin = io.StringIO()
+        with patch('sys.stdout', stdout_dropin):
+            dropin_ev = preflight(self.values, allow_base_sha256=self.base_sha)
+        self.assertFalse(dropin_ev['deluxe']['reference_plugin_match'])
+        self.assertNotIn('local_dev_override', dropin_ev['deluxe'])
+        self.assertIn(alt_prx_sha, dropin_ev['deluxe']['warning'])
+        self.assertIn('WARNING', stdout_dropin.getvalue())
+        # Malformed or conflicting explicit override still fails hard
         with self.assertRaisesRegex(ValueError, '64'):
             preflight(self.values, allow_base_sha256=self.base_sha, allow_plugin_prx_sha256='bad-prx-sha')
+        with self.assertRaisesRegex(ValueError, alt_prx_sha):
+            preflight(self.values, allow_base_sha256=self.base_sha, allow_plugin_prx_sha256='0' * 64)
         stdout = io.StringIO()
         with patch('sys.stdout', stdout):
             evidence = preflight(self.values, allow_base_sha256=self.base_sha,
@@ -442,12 +554,19 @@ class DownstreamSelfPlaygoAndPackageTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name).resolve()
 
-    def test_pipeline_stock_and_output_eboot_override_helpers(self):
+    def test_pipeline_stock_and_output_eboot_warn_and_enforce_explicit_overrides(self):
         expected_stock = profile()['eboot_sha256']
         alt_stock = '1' * 64
+        with patch('sys.stdout', io.StringIO()):
+            dropin_stock = pipeline.check_stock_eboot_sha256(alt_stock, expected_stock)
+        self.assertEqual(dropin_stock['actual_sha256'], alt_stock)
+        self.assertFalse(dropin_stock['reference_sha256_match'])
+        self.assertIn(alt_stock, dropin_stock['warning'])
+        # Explicit conflicting override still fails hard
         with self.assertRaises(RuntimeError):
-            pipeline.check_stock_eboot_sha256(alt_stock, expected_stock)
-        override = pipeline.check_stock_eboot_sha256(alt_stock, expected_stock, allow_eboot_sha256=alt_stock.upper())
+            pipeline.check_stock_eboot_sha256(alt_stock, expected_stock, allow_eboot_sha256='0' * 64)
+        with patch('sys.stdout', io.StringIO()):
+            override = pipeline.check_stock_eboot_sha256(alt_stock, expected_stock, allow_eboot_sha256=alt_stock.upper())
         self.assertEqual(override['actual_sha256'], alt_stock)
         self.assertEqual(override['profile_expected_sha256'], expected_stock)
         self.assertIn(alt_stock, override['warning'])
@@ -455,23 +574,182 @@ class DownstreamSelfPlaygoAndPackageTests(unittest.TestCase):
 
         expected_out = profile()['reference_eboot_sha256']
         alt_out = '2' * 64
-        with self.assertRaises(RuntimeError):
-            pipeline.check_output_eboot_sha256(alt_out, expected_out)
-        out_override = pipeline.check_output_eboot_sha256(alt_out, expected_out, allow_unverified_output_eboot=True)
+        with patch('sys.stdout', io.StringIO()):
+            dropin_out = pipeline.check_output_eboot_sha256(alt_out, expected_out)
+        self.assertEqual(dropin_out['actual_sha256'], alt_out)
+        self.assertFalse(dropin_out['reference_sha256_match'])
+        self.assertIn(alt_out, dropin_out['warning'])
+        with patch('sys.stdout', io.StringIO()):
+            out_override = pipeline.check_output_eboot_sha256(alt_out, expected_out, allow_unverified_output_eboot=True)
         self.assertEqual(out_override['actual_sha256'], alt_out)
         self.assertEqual(out_override['profile_expected_sha256'], expected_out)
         self.assertIn(alt_out, out_override['warning'])
+        self.assertIsNone(pipeline.check_output_eboot_sha256(expected_out, expected_out))
 
-    def test_core_static_build_verify_stock_eboot_supports_override(self):
+    def test_core_static_build_verify_stock_eboot_warns_and_enforces_explicit_override(self):
         build_mod = _load_module('core_static_build_test', 'core/static/build.py')
         fake_eboot = b'custom-stock-eboot'
         fake_sha = hashlib.sha256(fake_eboot).hexdigest()
-        with patch.dict('os.environ', {'RB4DX_ALLOW_EBOOT_SHA256': ''}):
+        with patch.dict('os.environ', {'RB4DX_ALLOW_EBOOT_SHA256': ''}), patch('sys.stdout', io.StringIO()):
+            actual_dropin, non_ref = build_mod.verify_stock_eboot_sha256(fake_eboot)
+            self.assertEqual(actual_dropin, fake_sha)
+            self.assertTrue(non_ref)
             with self.assertRaises(AssertionError):
-                build_mod.verify_stock_eboot_sha256(fake_eboot)
+                build_mod.verify_stock_eboot_sha256(fake_eboot, allow_eboot_sha256='0' * 64)
+            with self.assertRaises(ValueError):
+                build_mod.verify_stock_eboot_sha256(fake_eboot, allow_eboot_sha256='not-hex')
             actual, overridden = build_mod.verify_stock_eboot_sha256(fake_eboot, allow_eboot_sha256=fake_sha)
         self.assertEqual(actual, fake_sha)
         self.assertTrue(overridden)
+
+    def test_inspect_eboot_hard_fails_on_invalid_self_and_missing_patch_anchors(self):
+        inspect_mod = _load_module('core_inspect_eboot_test', 'core/inspect_eboot.py')
+
+        # 1. Invalid / missing ELF in SELF fails hard
+        with self.assertRaisesRegex(ValueError, 'ELF'):
+            inspect_mod.extract_self_to_elf(b'not-a-self-at-all')
+        with self.assertRaisesRegex(ValueError, 'truncated'):
+            inspect_mod.extract_self_to_elf(b'\x7fELF' + b'\x00' * 10)
+
+        # 2. Build a compact synthetic ELF covering 19 hooks + SortStars + zeroed text cave + valid RW tail
+        text_size = 0x2000
+        cave_start, cave_end = 0x1000, 0x1800
+        sort_stars = 0x0900
+        rw_vaddr, rw_memsz = 0x3000, 0x500
+        state_start, state_end = 0x3600, 0x4000
+        text_file_off = 0x200
+        # Valid 5-byte x86-64 prologue: push rbp; mov rbp, rsp; nop (55 48 89 e5 90)
+        valid_prologue = b'\x55\x48\x89\xe5\x90\x90\x90\x90'
+        hooks = {f'Hook{i:02d}': 0x100 + i * 0x20 for i in range(19)}
+
+        def build_elf(*, bad_cave=False, zero_hook=None, branch_hook=None, rw_mem=rw_memsz):
+            buf = bytearray(text_file_off + text_size)
+            buf[:4] = b'\x7fELF'
+            for name, va in list(hooks.items()) + [('SortStars', sort_stars)]:
+                if name == zero_hook:
+                    continue
+                code = b'\xe8\x00\x00\x00\x00' if name == branch_hook else valid_prologue
+                buf[text_file_off + va:text_file_off + va + len(code)] = code
+            if bad_cave:
+                buf[text_file_off + cave_start + 4] = 0x90
+            ph = [
+                # (p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align)
+                (1, 5, text_file_off, 0, 0, text_size, text_size, 0x1000),
+                (1, 6, text_file_off + text_size, rw_vaddr, rw_vaddr, 0, rw_mem, 0x1000),
+            ]
+            return bytes(buf), ph
+
+        elf_ok, ph_ok = build_elf()
+        verified = inspect_mod.validate_eboot_anchors(
+            elf_ok, ph_ok, hooks,
+            cave_start=cave_start, cave_end=cave_end,
+            state_start=state_start, state_end=state_end,
+            sort_stars_offset=sort_stars,
+        )
+        self.assertEqual(len(verified), 20)
+
+        # Non-zeroed text cave fails hard
+        elf_cave, ph_cave = build_elf(bad_cave=True)
+        with self.assertRaisesRegex(ValueError, 'text cave'):
+            inspect_mod.validate_eboot_anchors(
+                elf_cave, ph_cave, hooks,
+                cave_start=cave_start, cave_end=cave_end,
+                state_start=state_start, state_end=state_end,
+                sort_stars_offset=sort_stars,
+            )
+
+        # Missing hook count fails hard
+        with self.assertRaisesRegex(ValueError, '19 hook anchors'):
+            inspect_mod.validate_eboot_anchors(
+                elf_ok, ph_ok, dict(list(hooks.items())[:-1]),
+                cave_start=cave_start, cave_end=cave_end,
+                state_start=state_start, state_end=state_end,
+                sort_stars_offset=sort_stars,
+            )
+
+        # Zeroed hook anchor fails hard
+        elf_zero, ph_zero = build_elf(zero_hook='Hook03')
+        with self.assertRaisesRegex(ValueError, 'Hook03'):
+            inspect_mod.validate_eboot_anchors(
+                elf_zero, ph_zero, hooks,
+                cave_start=cave_start, cave_end=cave_end,
+                state_start=state_start, state_end=state_end,
+                sort_stars_offset=sort_stars,
+            )
+
+        # Branch/call in stolen prologue fails hard
+        elf_branch, ph_branch = build_elf(branch_hook='Hook07')
+        with self.assertRaisesRegex(ValueError, 'branch/call'):
+            inspect_mod.validate_eboot_anchors(
+                elf_branch, ph_branch, hooks,
+                cave_start=cave_start, cave_end=cave_end,
+                state_start=state_start, state_end=state_end,
+                sort_stars_offset=sort_stars,
+            )
+
+        # Out-of-bounds hook fails hard
+        oob_hooks = {**hooks, 'Hook00': text_size + 0x100}
+        with self.assertRaisesRegex(ValueError, 'outside executable'):
+            inspect_mod.validate_eboot_anchors(
+                elf_ok, ph_ok, oob_hooks,
+                cave_start=cave_start, cave_end=cave_end,
+                state_start=state_start, state_end=state_end,
+                sort_stars_offset=sort_stars,
+            )
+
+        # RW tail overlapping p_memsz fails hard
+        elf_rw, ph_rw = build_elf(rw_mem=0x700)
+        with self.assertRaisesRegex(ValueError, 'RW tail'):
+            inspect_mod.validate_eboot_anchors(
+                elf_rw, ph_rw, hooks,
+                cave_start=cave_start, cave_end=cave_end,
+                state_start=state_start, state_end=state_end,
+                sort_stars_offset=sort_stars,
+            )
+
+    def test_eu_cusa02901_supported_and_unknown_title_rejected_in_packaging_and_verify(self):
+        stage_mod = _load_module('core_static_stage_eu_test', 'core/static/stage_package.py')
+        pkg_mod = _load_module('core_static_pkg_eu_test', 'core/static/package.py')
+        verify_mod = _load_module('core_static_verify_eu_test', 'core/static/verify_package.py')
+
+        eu_cid = 'EP8802-CUSA02901_00-ROCKBAND4PS40000'
+        eu_cmd = stage_mod.build_gp4_create_command(
+            Path('tool.exe'), Path('eu.gp4'), base_pkg=Path('base.pkg'),
+            package_mode='patch', content_id=eu_cid,
+        )
+        self.assertIn(eu_cid, eu_cmd)
+
+        eu_gp_sfo = self.root / 'eu_gp.sfo'
+        eu_gp_sfo.write_bytes(_make_sfo({
+            'TITLE_ID': 'CUSA02901', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00',
+            'CONTENT_ID': eu_cid,
+        }))
+        eu_vals = pkg_mod.validate_staged_sfo(eu_gp_sfo, package_mode='patch')
+        self.assertEqual(pkg_mod.output_pkg_name(eu_vals), f'{eu_cid}-A0221-V0100.pkg')
+
+        bad_sfo = self.root / 'bad_tid.sfo'
+        bad_sfo.write_bytes(_make_sfo({
+            'TITLE_ID': 'CUSA99999', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00',
+        }))
+        with self.assertRaisesRegex(RuntimeError, 'CUSA02084/CUSA02901'):
+            pkg_mod.validate_staged_sfo(bad_sfo, package_mode='patch')
+
+        eu_hdr = bytearray(0x438)
+        eu_hdr[:4] = b'\x7fCNT'
+        eu_hdr[0x40:0x64] = eu_cid.encode('ascii')
+        eu_hdr[0x74:0x78] = (0x1e).to_bytes(4, 'big')
+        eu_hdr[0x430:0x438] = (9999).to_bytes(8, 'big')
+        verify_mod.validate_pkg_header(bytes(eu_hdr), 9999, package_mode='patch')
+        verify_mod.validate_packaged_sfo({'TITLE_ID': 'CUSA02901', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+                                         package_mode='patch')
+
+        bad_hdr = bytearray(eu_hdr)
+        bad_hdr[0x40:0x64] = b'UP8802-CUSA99999_00-ROCKBAND4PS40000'
+        with self.assertRaises(AssertionError):
+            verify_mod.validate_pkg_header(bytes(bad_hdr), 9999, package_mode='patch')
+        with self.assertRaises(AssertionError):
+            verify_mod.validate_packaged_sfo({'TITLE_ID': 'CUSA99999', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+                                             package_mode='patch')
 
     def test_fix_playgo_reads_manifest_xml_plgo_dat_and_falls_back_to_single_chunk(self):
         fix_playgo = _load_module('core_static_fix_playgo_test', 'core/static/fix_playgo.py')

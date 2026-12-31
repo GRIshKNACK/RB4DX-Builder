@@ -29,10 +29,17 @@ def sfo_values(data):
         result[name]=raw.rstrip(b'\0').decode(errors='replace') if fmt==0x204 else raw.hex()
     return result
 
+SUPPORTED_CONTENT_IDS={
+    'UP8802-CUSA02084_00-ROCKBAND4PS40000',
+    'EP8802-CUSA02901_00-ROCKBAND4PS40000',
+}
+SUPPORTED_TITLE_IDS={'CUSA02084','CUSA02901'}
+
+
 def validate_pkg_header(header,pkg_size,package_mode='patch'):
     assert header[:4]==b'\x7fCNT'
     assert int.from_bytes(header[0x430:0x438],'big')==pkg_size
-    assert header[0x40:0x64].decode()=='UP8802-CUSA02084_00-ROCKBAND4PS40000'
+    assert header[0x40:0x64].decode() in SUPPORTED_CONTENT_IDS
     content_type=int.from_bytes(header[0x74:0x78],'big');flags=int.from_bytes(header[0x78:0x7c],'big')
     if package_mode=='app':
         assert content_type==0x1a and not (flags&(0x00100000|0x40000000))
@@ -41,7 +48,7 @@ def validate_pkg_header(header,pkg_size,package_mode='patch'):
 
 
 def validate_packaged_sfo(values,package_mode='patch'):
-    assert values['TITLE_ID']=='CUSA02084'
+    assert values['TITLE_ID'] in SUPPORTED_TITLE_IDS
     if package_mode=='app':
         assert values['CATEGORY']=='gd' and values['VERSION']=='02.21'
     else:

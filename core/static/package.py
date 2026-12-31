@@ -24,21 +24,24 @@ def read_sfo(path):
     return result
 
 
+SUPPORTED_TITLE_IDS={'CUSA02084','CUSA02901'}
+
+
 def validate_staged_sfo(sfo_path,package_mode='patch'):
     values=read_sfo(sfo_path)
     if package_mode=='app':
-        if values.get('CATEGORY')!='gd' or values.get('VERSION')!='02.21' or values.get('TITLE_ID')!='CUSA02084':
+        if values.get('CATEGORY')!='gd' or values.get('VERSION')!='02.21' or values.get('TITLE_ID') not in SUPPORTED_TITLE_IDS:
             raise RuntimeError(
                 f"Staged param.sfo has TITLE_ID={values.get('TITLE_ID')!r}, CATEGORY={values.get('CATEGORY')!r}, "
                 f"APP_VER={values.get('APP_VER')!r}, VERSION={values.get('VERSION')!r}; "
-                "standalone img_create (pkg_ps4_app) and verify_package.py require CUSA02084 CATEGORY='gd' and VERSION='02.21'."
+                "standalone img_create (pkg_ps4_app) and verify_package.py require CUSA02084/CUSA02901 CATEGORY='gd' and VERSION='02.21'."
             )
         return values
-    if values.get('CATEGORY')!='gp' or values.get('APP_VER')!='02.21' or values.get('TITLE_ID')!='CUSA02084':
+    if values.get('CATEGORY')!='gp' or values.get('APP_VER')!='02.21' or values.get('TITLE_ID') not in SUPPORTED_TITLE_IDS:
         raise RuntimeError(
             f"Staged param.sfo has TITLE_ID={values.get('TITLE_ID')!r}, CATEGORY={values.get('CATEGORY')!r}, "
             f"APP_VER={values.get('APP_VER')!r}; img_create (pkg_ps4_patch) and verify_package.py "
-            "strictly require a CUSA02084 update PKG with CATEGORY='gp' and APP_VER='02.21'."
+            "strictly require a CUSA02084/CUSA02901 update PKG with CATEGORY='gp' and APP_VER='02.21'."
         )
     return values
 
@@ -129,7 +132,8 @@ def main():
         p=subprocess.run(command,cwd=tool.parent,stdout=log,stderr=subprocess.STDOUT,
                          creationflags=0x08000000 if os.name=='nt' else 0)
     if p.returncode==0 and not target.is_file():
-        pkgs=sorted(dist.glob('UP8802-CUSA02084_00-ROCKBAND4PS40000-*.pkg'))
+        cid=sfo_values.get('CONTENT_ID','UP8802-CUSA02084_00-ROCKBAND4PS40000')
+        pkgs=sorted(dist.glob(f'{cid}-*.pkg'))
         if len(pkgs)==1:
             metadata['output_name']=pkgs[0].name
     metadata['exit_code']=p.returncode

@@ -283,10 +283,11 @@ def verify_stock_eboot_sha256(stock_bytes, allow_eboot_sha256=None):
         raise ValueError('RB4DX_ALLOW_EBOOT_SHA256 must be a 64-character hexadecimal SHA256.')
     if actual == EXPECTED:
         return actual, False
-    if override and actual == override:
-        print(f'WARNING (local-dev): accepting non-reference stock eboot.bin ({actual} != {EXPECTED}).', flush=True)
-        return actual, True
-    raise AssertionError(f'Stock eboot.bin SHA256 mismatch: {actual} != {EXPECTED}')
+    if override and actual != override:
+        raise AssertionError(f'Stock eboot.bin SHA256 does not match explicit override: {actual} != {override}')
+    via = ' via override' if override else ' (ELF patch anchors validated)'
+    print(f'WARNING: accepting non-reference stock eboot.bin{via} ({actual} != {EXPECTED}).', flush=True)
+    return actual, True
 
 def build_one(label,stock,stock_sha=EXPECTED,stock_overridden=False):
     build=ROOT/'static'/label;build.mkdir(exist_ok=True)

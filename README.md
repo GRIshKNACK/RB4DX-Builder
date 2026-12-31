@@ -6,6 +6,8 @@ Build a self-contained, firmware-independent **Rock Band 4 Deluxe** PS4/PS5 PKG 
 
 The RB4DX plugin is compiled directly into `eboot.bin` as a **100% position-independent (PIE/GOT, ASLR-safe)** static payload with zero hardcoded PS5 firmware offsets, so no runtime PRX loader is required.
 
+**Hardware tested on PS5 firmware 14.42** with the **latest RB4DX Nightly**, **latest `kstuff-ng`**, and **latest `ShadowMount`** (19/19 static hooks active under ASLR, existing saves preserved via `sce_sys/keystone`, zero runtime PRX required).
+
 > **BYO Files Only**: This repository contains source code and scripts only. No game files, Deluxe assets, encryption keys, or `orbis-pub-cmd.exe` binaries are included.
 
 ---
@@ -139,7 +141,7 @@ Completed packages are published to `dist/<build-id>/` alongside `build-report.j
 
 | Target / Input | Status | Notes |
 | --- | --- | --- |
-| **Rock Band 4 US (`CUSA02084`) v02.21** (decrypted FPKG, Base+Update or Merged Standalone) | **Verified** | Firmware-independent PIE/GOT static hooks; verified on PS5 (ASLR-safe, preserves `sce_sys/keystone` for existing saves and `npbind.dat`/trophies). |
+| **Rock Band 4 US (`CUSA02084`) v02.21** (decrypted FPKG, Base+Update or Merged Standalone) | **Verified** | Firmware-independent PIE/GOT static hooks; verified on **PS5 14.42** with the **latest RB4DX Nightly**, **latest `kstuff-ng`**, and **latest `ShadowMount`** (ASLR-safe, preserves `sce_sys/keystone` for existing saves and `npbind.dat`/trophies). |
 | **Rock Band 4 EU (`CUSA02901`) v02.21** (decrypted FPKG) | **Experimental / Anchor-Gated** | Accepted by preflight and packaging with an edition warning; strictly gated by ELF text cave, RW tail, 19 hook prologue anchors, and `SortStars` validation before compilation. |
 | **Encrypted Retail PSN PKGs & Delta Patches (`-DP`)** | **Unsupported** | Cannot be decrypted with the fake-PKG zero passcode (`fake key valid: False` / `Invalid PFS superblock`). Decrypted FPKGs are required. |
 | **Other PS4 Titles (Base `gd` + Update `gp` FPKGs)** | **Supported (Merger Only)** | Use **Tab 2 — Game Merger** without RB4DX binary patching. |

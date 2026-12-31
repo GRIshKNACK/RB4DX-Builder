@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Distro = 'Ubuntu',
+    [string]$Distro = '',
     [switch]$SkipSystemPackages
 )
 $ErrorActionPreference = 'Stop'
@@ -35,7 +35,13 @@ if ($launcher) {
 $venvPython = '.\.venv\Scripts\python.exe'
 & $venvPython -m pip install --disable-pip-version-check -r (Join-Path $projectRoot 'requirements.txt')
 if ($LASTEXITCODE -ne 0) { throw 'Failed to install Python dependencies.' }
-$setupArguments = @((Join-Path $projectRoot 'builder.py'), 'setup', '--distro', $Distro)
+$guiRequirements = Join-Path $projectRoot 'requirements-gui.txt'
+if (Test-Path -LiteralPath $guiRequirements) {
+    & $venvPython -m pip install --disable-pip-version-check -r $guiRequirements
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to install GUI Python dependencies.' }
+}
+$setupArguments = @((Join-Path $projectRoot 'builder.py'), 'setup')
+if ($Distro) { $setupArguments += @('--distro', $Distro) }
 if ($SkipSystemPackages) { $setupArguments += '--skip-system-packages' }
 & $venvPython @setupArguments
 if ($LASTEXITCODE -ne 0) { throw 'Tool setup failed. Review the message above.' }

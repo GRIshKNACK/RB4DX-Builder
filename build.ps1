@@ -13,7 +13,7 @@ param(
     [switch]$KeepRedundantFiles,
     [switch]$StandaloneApp,
     [string]$ReuseWork,
-    [string]$Distro = 'Ubuntu',
+    [string]$Distro = '',
     [switch]$CheckOnly,
     [switch]$CompileOnly,
     [switch]$SkipSystemPackages
@@ -30,7 +30,9 @@ if ($ReuseWork) { $ReuseWork = [System.IO.Path]::GetFullPath($ReuseWork) }
 Set-Location -LiteralPath $projectRoot
 $venvPython = '.\.venv\Scripts\python.exe'
 if (-not $CheckOnly -and -not (Test-Path -LiteralPath $venvPython)) {
-    & .\install.ps1 -Distro $Distro -SkipSystemPackages:$SkipSystemPackages
+    $installParams = @{ SkipSystemPackages = $SkipSystemPackages }
+    if ($Distro) { $installParams.Distro = $Distro }
+    & .\install.ps1 @installParams
     $SkipSystemPackages = $true
 }
 $builderArguments = @((Join-Path $projectRoot 'builder.py'))
@@ -48,7 +50,7 @@ foreach ($entry in @(
 )) {
     if ($entry[1]) { $builderArguments += @($entry[0], $entry[1]) }
 }
-$builderArguments += @('--distro', $Distro)
+if ($Distro) { $builderArguments += @('--distro', $Distro) }
 if ($AllowUnverifiedOutputEboot) { $builderArguments += '--allow-unverified-output-eboot' }
 if ($AllowSfoMismatch) { $builderArguments += '--allow-sfo-mismatch' }
 if ($KeepRedundantFiles) { $builderArguments += '--keep-redundant-files' }

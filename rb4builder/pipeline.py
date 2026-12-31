@@ -7,8 +7,30 @@ import sys
 import uuid
 from .common import ROOT, LOCK, PROFILE, environment, linux_path, profile, read_json, run, sha256, wsl, write_json
 from .inputs import _env_flag, _parse_sha256_override, stage_assets
+from .setup import resolve_wsl_distro
 
 NAME = 'UP8802-CUSA02084_00-ROCKBAND4PS40000-A0221-V0100.pkg'
+
+ENCRYPTED_PKG_MARKERS = (
+    'fake key valid: false',
+    'zero passcode valid: false',
+    'invalid pfs superblock',
+)
+
+
+def format_pkgtool_error(error_text, pkg_label=None):
+    """Translate raw LibOrbisPkg encrypted-PKG / delta-patch failures into a plain-English error."""
+    text = str(error_text or '')
+    lower = text.lower()
+    if any(marker in lower for marker in ENCRYPTED_PKG_MARKERS):
+        target = f' ({pkg_label})' if pkg_label else ''
+        return (
+            f'Encrypted retail PSN PKG or delta patch (-DP) detected{target}.\n'
+            'Encrypted retail PSN PKGs and delta patches (-DP) are not supported because they cannot be '
+            'decrypted with the fake-PKG zero passcode. A decrypted FPKG (Fake PKG) is required.\n'
+            f'LibOrbisPkg detail: {text.strip()[-600:]}'
+        )
+    return None
 
 
 def source_inventory():
@@ -225,10 +247,11 @@ def make_build_report(identity, evidence, selection, tool_versions, source_hashe
     return report
 
 
-def build(values, evidence, distro='Ubuntu', compile_only=False, *,
+def build(values, evidence, distro=None, compile_only=False, *,
           allow_plugin_prx_sha256=None, allow_eboot_sha256=None,
           allow_unverified_output_eboot=False, keep_redundant_files=False,
           standalone_app=False, reuse_work=None):
+    distro = resolve_wsl_distro(distro)
     standalone = bool(standalone_app) or _env_flag('RB4DX_STANDALONE_APP') or evidence.get('package_mode') == 'app'
     package_mode = 'app' if standalone else 'patch'
     evidence['package_mode'] = package_mode
@@ -261,11 +284,23 @@ def build(values, evidence, distro='Ubuntu', compile_only=False, *,
         return action()
 
     def core(script):
-        return run([sys.executable, work / script], cwd=work, env=env,
-                   log=work / 'logs' / (Path(script).stem + '.log'))
+        try:
+            return run([sys.executable, work / script], cwd=work, env=env,
+                       log=work / 'logs' / (Path(script).stem + '.log'))
+        except RuntimeError as exc:
+            friendly = format_pkgtool_error(exc, pkg_label=values['update_pkg'].name)
+            if friendly:
+                raise RuntimeError(friendly) from exc
+            raise
 
     def pkg(*args):
-        return wsl(distro, 'dotnet', 'bin/pkgtool/PkgTool.Local.dll', *args, cwd=work, capture=True)
+        try:
+            return wsl(distro, 'dotnet', 'bin/pkgtool/PkgTool.Local.dll', *args, cwd=work, capture=True)
+        except RuntimeError as exc:
+            friendly = format_pkgtool_error(exc, pkg_label=values['update_pkg'].name)
+            if friendly:
+                raise RuntimeError(friendly) from exc
+            raise
 
     try:
         config = {name: (str(path) if path is not None else None) for name, path in values.items()}
@@ -438,8 +473,9 @@ def build(values, evidence, distro='Ubuntu', compile_only=False, *,
         raise
 
 
-def resume_packaging(work_dir, distro='Ubuntu'):
+def resume_packaging(work_dir, distro=None):
     """Resume Steps 6-8 (package, restore npbind, verify, publish to dist/) on an already-staged work folder."""
+    distro = resolve_wsl_distro(distro)
     work = Path(work_dir).resolve()
     if not work.is_dir():
         raise RuntimeError(f'Work folder does not exist: {work}')

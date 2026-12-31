@@ -1,0 +1,593 @@
+"""Tab 1 — Clean 1-PKG RB4DX Updater workflow (Stock Merged or Already-Patched RB4DX PKG)."""
+from pathlib import Path
+import os
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QVBoxLayout, QWidget,
+)
+from ..common import ROOT
+from .inspector import (
+    PROFILES, can_safely_replace_in_place, evaluate_compatibility,
+    format_pkg_summary, inspect_pkg_file, pinned_plugin_commit,
+)
+from .universal import get_compiled_eboot_cache, run_rb4dx_updater_task
+from .updater import (
+    check_github_updates, download_nightly_asset, load_nightly_cache_meta,
+)
+from .widgets import (
+    CollapsibleSection, CompatibilityBadge, DropZoneFrame, WorkerThread,
+)
+
+
+class UpdaterTab(QWidget):
+    log_message = Signal(str)
+    warning_message = Signal(str)
+    status_message = Signal(str)
+    error_message = Signal(str)
+    progress_changed = Signal(int, int, str)
+    busy_changed = Signal(bool)
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.settings = settings
+        self.pkg_info = None
+        self.deluxe_path = None
+        self.latest_ps4_asset = None
+        self.plugin_upstream_changed = False
+        self.last_output_dir = None
+        self._build_warnings = []
+        self._worker = None
+        self._update_worker = None
+        self._download_worker = None
+
+        self._build_ui()
+        self._restore_saved_inputs()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 12)
+        layout.setSpacing(12)
+
+        # Section 1: Single Saved Merged RB4 v02.21 PKG Slot
+        self.pkg_drop = DropZoneFrame(accept_dirs=False, extensions={'.pkg'})
+        self.pkg_drop.paths_dropped.connect(self._on_pkg_dropped)
+
+        pkg_top = QHBoxLayout()
+        pkg_top.setSpacing(8)
+        pkg_title = QLabel('Merged RB4 v02.21 PKG')
+        pkg_title.setStyleSheet('font-weight: 700; color: #f8fafc;')
+        self.compat_badge = CompatibilityBadge('Awaiting PKG')
+        self.browse_pkg_btn = QPushButton('Browse')
+        self.browse_pkg_btn.clicked.connect(self._browse_pkg)
+        self.clear_pkg_btn = QPushButton('×')
+        self.clear_pkg_btn.setObjectName('ClearButton')
+        self.clear_pkg_btn.setVisible(False)
+        self.clear_pkg_btn.clicked.connect(self._clear_pkg)
+        pkg_top.addWidget(pkg_title)
+        pkg_top.addSpacing(6)
+        pkg_top.addWidget(self.compat_badge)
+        pkg_top.addStretch()
+        pkg_top.addWidget(self.browse_pkg_btn)
+        pkg_top.addWidget(self.clear_pkg_btn)
+        self.pkg_drop._layout.addLayout(pkg_top)
+
+        self.pkg_file_label = QLabel('Drop a stock merged RB4 v02.21 PKG or an already-built RB4DX PKG here (saved for future updates)')
+        self.pkg_file_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
+        self.pkg_file_label.setWordWrap(True)
+        self.pkg_drop._layout.addWidget(self.pkg_file_label)
+
+        self.pkg_summary_label = QLabel('')
+        self.pkg_summary_label.setStyleSheet('color: #7dd3fc; font-size: 12px; font-weight: 600;')
+        self.pkg_summary_label.setVisible(False)
+        self.pkg_drop._layout.addWidget(self.pkg_summary_label)
+
+        self.plugin_warn_label = QLabel('')
+        self.plugin_warn_label.setStyleSheet('color: #fcd34d; font-size: 12px;')
+        self.plugin_warn_label.setWordWrap(True)
+        self.plugin_warn_label.setVisible(False)
+        self.pkg_drop._layout.addWidget(self.plugin_warn_label)
+
+        layout.addWidget(self.pkg_drop)
+
+        # Section 2: RB4DX Nightly Assets
+        dx_card = QFrame()
+        dx_card.setObjectName('Card')
+        dx_layout = QVBoxLayout(dx_card)
+        dx_layout.setContentsMargins(12, 10, 12, 10)
+        dx_layout.setSpacing(8)
+
+        self.deluxe_drop = DropZoneFrame(accept_dirs=True, extensions={'.zip'})
+        self.deluxe_drop.paths_dropped.connect(self._on_deluxe_dropped)
+        dx_top = QHBoxLayout()
+        dx_top.setSpacing(6)
+        dx_title = QLabel('RB4DX Nightly')
+        dx_title.setStyleSheet('font-weight: 700; color: #f8fafc;')
+        self.deluxe_file_label = QLabel('Drop local RB4DX-PS4.zip or click Check for Updates below')
+        self.deluxe_file_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
+        self.browse_dx_zip_btn = QPushButton('ZIP')
+        self.browse_dx_zip_btn.clicked.connect(self._browse_deluxe_zip)
+        self.browse_dx_dir_btn = QPushButton('Folder')
+        self.browse_dx_dir_btn.clicked.connect(self._browse_deluxe_dir)
+        self.clear_dx_btn = QPushButton('×')
+        self.clear_dx_btn.setObjectName('ClearButton')
+        self.clear_dx_btn.setVisible(False)
+        self.clear_dx_btn.clicked.connect(self._clear_deluxe)
+        dx_top.addWidget(dx_title)
+        dx_top.addSpacing(8)
+        dx_top.addWidget(self.deluxe_file_label, 1)
+        dx_top.addWidget(self.browse_dx_zip_btn)
+        dx_top.addWidget(self.browse_dx_dir_btn)
+        dx_top.addWidget(self.clear_dx_btn)
+        self.deluxe_drop._layout.addLayout(dx_top)
+        dx_layout.addWidget(self.deluxe_drop)
+
+        upd_row = QHBoxLayout()
+        upd_row.setSpacing(8)
+        self.check_updates_btn = QPushButton('Check for Updates')
+        self.check_updates_btn.clicked.connect(self._check_updates)
+        self.download_nightly_btn = QPushButton('Download Latest')
+        self.download_nightly_btn.setEnabled(False)
+        self.download_nightly_btn.clicked.connect(self._download_latest_nightly)
+        self.nightly_status_label = QLabel('Checks GitHub rolling nightly (never auto-downloads).')
+        self.nightly_status_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
+        upd_row.addWidget(self.check_updates_btn)
+        upd_row.addWidget(self.download_nightly_btn)
+        upd_row.addWidget(self.nightly_status_label, 1)
+        dx_layout.addLayout(upd_row)
+        layout.addWidget(dx_card)
+
+        # Section 3: Primary Action Row + Replace Guard + Rivals Note
+        act_row = QHBoxLayout()
+        act_row.setSpacing(10)
+        self.build_btn = QPushButton('Update RB4DX PKG')
+        self.build_btn.setObjectName('PrimaryButton')
+        self.build_btn.clicked.connect(self._start_update)
+        self.cancel_btn = QPushButton('Cancel')
+        self.cancel_btn.setObjectName('DangerButton')
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self._cancel_build)
+        self.replace_cb = QCheckBox('Replace existing RB4DX PKG after verification')
+        self.replace_cb.setChecked(bool(self.settings.get('replace_existing_pkg', False)))
+        self.open_out_btn = QPushButton('Open Output Folder')
+        self.open_out_btn.setEnabled(False)
+        self.open_out_btn.clicked.connect(self._open_output)
+        act_row.addWidget(self.build_btn)
+        act_row.addWidget(self.cancel_btn)
+        act_row.addSpacing(8)
+        act_row.addWidget(self.replace_cb)
+        act_row.addStretch()
+        act_row.addWidget(self.open_out_btn)
+        layout.addLayout(act_row)
+
+        rivals_note = QLabel(
+            'Rivals Expansion (RBEXPANSIONPACK1) is installed once separately on console and persists across RB4DX game updates.'
+        )
+        rivals_note.setStyleSheet('color: #64748b; font-size: 11px;')
+        rivals_note.setWordWrap(True)
+        layout.addWidget(rivals_note)
+
+        self.warning_banner = QLabel('')
+        self.warning_banner.setStyleSheet(
+            'background-color: #451a03; color: #fcd34d; border: 1px solid #f59e0b; '
+            'border-radius: 6px; padding: 6px 10px; font-size: 12px;'
+        )
+        self.warning_banner.setWordWrap(True)
+        self.warning_banner.setVisible(False)
+        layout.addWidget(self.warning_banner)
+
+        # Section 4: Collapsed Advanced Drawer (closed by default)
+        self.advanced_section = CollapsibleSection(
+            'Advanced', expanded=bool(self.settings.get('advanced_open', False))
+        )
+        adv = self.advanced_section.body_layout
+
+        adv_row1 = QHBoxLayout()
+        adv_row1.setSpacing(8)
+        adv_row1.addWidget(QLabel('Profile:'))
+        self.profile_combo = QComboBox()
+        for key, prof in PROFILES.items():
+            self.profile_combo.addItem(prof['label'], key)
+        pidx = self.profile_combo.findData(self.settings.get('profile_id', 'us-02.21'))
+        if pidx >= 0:
+            self.profile_combo.setCurrentIndex(pidx)
+        self.profile_combo.currentIndexChanged.connect(self._refresh_state)
+        adv_row1.addWidget(self.profile_combo, 1)
+        self.plugin_status_badge = CompatibilityBadge(f'Plugin: {pinned_plugin_commit()[:7]}')
+        adv_row1.addWidget(self.plugin_status_badge)
+        adv.addLayout(adv_row1)
+
+        adv_row2 = QHBoxLayout()
+        adv_row2.setSpacing(8)
+        adv_row2.addWidget(QLabel('WSL Distro:'))
+        self.distro_edit = QLineEdit(self.settings.get('wsl_distro', ''))
+        self.distro_edit.setPlaceholderText('Auto-detect Ubuntu')
+        self.distro_edit.setFixedWidth(140)
+        adv_row2.addWidget(self.distro_edit)
+        adv_row2.addWidget(QLabel('orbis-pub-cmd.exe:'))
+        self.packager_edit = QLineEdit(self.settings.get('last_packager', str(ROOT / 'inputs/tools/orbis-pub-cmd.exe')))
+        adv_row2.addWidget(self.packager_edit, 1)
+        browse_tool = QPushButton('Browse')
+        browse_tool.clicked.connect(self._browse_packager)
+        adv_row2.addWidget(browse_tool)
+        adv.addLayout(adv_row2)
+
+        adv_row3 = QHBoxLayout()
+        adv_row3.setSpacing(14)
+        self.keep_staging_cb = QCheckBox('Keep extracted game staging cache (~11 GB) for fast asset-only repacks')
+        self.keep_staging_cb.setChecked(bool(self.settings.get('keep_staging_cache', False)))
+        self.skip_apt_cb = QCheckBox('Skip apt')
+        self.skip_apt_cb.setChecked(bool(self.settings.get('skip_system_packages', True)))
+        adv_row3.addWidget(self.keep_staging_cb)
+        adv_row3.addWidget(self.skip_apt_cb)
+        adv_row3.addStretch()
+        adv.addLayout(adv_row3)
+
+        adv_row4 = QHBoxLayout()
+        adv_row4.setSpacing(14)
+        self.standalone_app_cb = QCheckBox('Standalone App (--standalone-app)')
+        self.standalone_app_cb.setChecked(bool(self.settings.get('standalone_app', True)))
+        self.allow_sfo_mismatch_cb = QCheckBox('Allow SFO Mismatch (--allow-sfo-mismatch)')
+        self.allow_sfo_mismatch_cb.setChecked(bool(self.settings.get('allow_sfo_mismatch', False)))
+        self.keep_redundant_files_cb = QCheckBox('Keep Redundant Files (--keep-redundant-files)')
+        self.keep_redundant_files_cb.setChecked(bool(self.settings.get('keep_redundant_files', False)))
+        adv_row4.addWidget(self.standalone_app_cb)
+        adv_row4.addWidget(self.allow_sfo_mismatch_cb)
+        adv_row4.addWidget(self.keep_redundant_files_cb)
+        adv_row4.addStretch()
+        adv.addLayout(adv_row4)
+
+        self.eboot_cache_label = QLabel('')
+        self.eboot_cache_label.setStyleSheet('color: #94a3b8; font-size: 11px;')
+        adv.addWidget(self.eboot_cache_label)
+        layout.addWidget(self.advanced_section)
+        layout.addStretch()
+
+    def _restore_saved_inputs(self):
+        saved_pkg = self.settings.get('saved_rb4_pkg') or ''
+        if saved_pkg and Path(saved_pkg).is_file():
+            self._set_pkg(Path(saved_pkg), silent=True)
+        elif (ROOT / 'inputs/update.pkg').is_file():
+            self._set_pkg(ROOT / 'inputs/update.pkg', silent=True)
+
+        saved_dx = self.settings.get('saved_deluxe_source') or ''
+        if saved_dx and Path(saved_dx).exists():
+            self._set_deluxe(Path(saved_dx))
+        elif (ROOT / 'inputs/RB4DX-PS4.zip').is_file():
+            self._set_deluxe(ROOT / 'inputs/RB4DX-PS4.zip')
+
+        self._refresh_eboot_cache_label()
+        self._refresh_state()
+
+    def _refresh_eboot_cache_label(self):
+        cached = get_compiled_eboot_cache()
+        if cached:
+            self.eboot_cache_label.setText(
+                f"Compiled eboot.bin cache (~30 MB): Ready ({cached['output_sha256'][:12]}… · commit {cached['plugin_commit'][:7]})"
+            )
+        else:
+            self.eboot_cache_label.setText(
+                'Compiled eboot.bin cache (~30 MB): Populated automatically on first build.'
+            )
+
+    def current_profile(self):
+        return self.profile_combo.currentData()
+
+    def collect_settings(self):
+        return {
+            'saved_rb4_pkg': str(self.pkg_info.path) if self.pkg_info else '',
+            'saved_deluxe_source': str(self.deluxe_path) if self.deluxe_path else '',
+            'profile_id': self.current_profile(),
+            'wsl_distro': self.distro_edit.text().strip(),
+            'last_packager': self.packager_edit.text().strip(),
+            'skip_system_packages': self.skip_apt_cb.isChecked(),
+            'keep_staging_cache': self.keep_staging_cb.isChecked(),
+            'replace_existing_pkg': self.replace_cb.isChecked() if self.replace_cb.isEnabled() else False,
+            'standalone_app': self.standalone_app_cb.isChecked(),
+            'allow_sfo_mismatch': self.allow_sfo_mismatch_cb.isChecked(),
+            'keep_redundant_files': self.keep_redundant_files_cb.isChecked(),
+            'advanced_open': self.advanced_section.is_expanded(),
+        }
+
+    def _set_pkg(self, path, silent=False):
+        if path is None:
+            self.pkg_info = None
+            self.pkg_drop.set_filled(False)
+            self.pkg_file_label.setText(
+                'Drop a stock merged RB4 v02.21 PKG or an already-built RB4DX PKG here (saved for future updates)'
+            )
+            self.pkg_file_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
+            self.pkg_summary_label.setVisible(False)
+            self.clear_pkg_btn.setVisible(False)
+            self._refresh_state()
+            return
+
+        info = inspect_pkg_file(path)
+        self.pkg_info = info
+        self.pkg_drop.set_filled(True)
+        self.pkg_file_label.setText(info.path.name)
+        self.pkg_file_label.setStyleSheet('color: #f8fafc; font-weight: 600;')
+        self.pkg_file_label.setToolTip(str(info.path))
+        self.pkg_summary_label.setText(format_pkg_summary(info))
+        self.pkg_summary_label.setVisible(True)
+        self.clear_pkg_btn.setVisible(True)
+        self.settings['last_game_dir'] = str(info.path.parent)
+        self.settings['saved_rb4_pkg'] = str(info.path)
+        if not silent:
+            self.log_message.emit(f'Loaded {info.path.name}: {format_pkg_summary(info)}')
+            if info.role in ('base', 'update'):
+                self.status_message.emit('Separate Base/Update PKG detected — use Tab 2 (Game Merger) to merge first.')
+        self._refresh_state()
+
+    def _refresh_state(self):
+        # Evaluate compatibility for single standalone RB4DX workflow
+        if self.pkg_info is None:
+            self.compat_badge.set_state('idle', 'Awaiting PKG', 'Drop a merged RB4 v02.21 PKG.')
+            can_build = False
+        elif self.pkg_info.role in ('base', 'update'):
+            self.compat_badge.set_state(
+                'warn', 'Use Tab 2 (Game Merger)',
+                'This is an unmerged Base or Update PKG. Merge Base + Update in Tab 2 first.'
+            )
+            can_build = False
+        else:
+            res = evaluate_compatibility('rb4dx_standalone', [self.pkg_info], self.current_profile())
+            badge_txt = (
+                'Ready · Asset-Only Repack'
+                if (res.level == 'ok' and self.pkg_info.rb4dx_kind == 'rb4dx_patched')
+                else ('Ready · Stock Merged' if res.level == 'ok' else res.badge)
+            )
+            self.compat_badge.set_state(res.level, badge_txt, res.detail)
+            can_build = res.level in ('ok', 'warn') and self.deluxe_path is not None and self._worker is None
+
+        # Safe-overwrite guard: disabled on stock unpatched PKGs
+        allow_replace, replace_tip = can_safely_replace_in_place(self.pkg_info)
+        self.replace_cb.setEnabled(allow_replace)
+        self.replace_cb.setToolTip(replace_tip)
+        if not allow_replace:
+            self.replace_cb.setChecked(False)
+
+        # Plugin-change warning when input is already-patched RB4DX
+        if self.plugin_upstream_changed and self.pkg_info and self.pkg_info.rb4dx_kind == 'rb4dx_patched':
+            self.plugin_warn_label.setText(
+                'Upstream RB4DX-Plugin code changed — asset-only repack keeps the existing eboot.bin; '
+                'select a stock v02.21 PKG to recompile if you update the pinned plugin.'
+            )
+            self.plugin_warn_label.setVisible(True)
+        else:
+            self.plugin_warn_label.setVisible(False)
+
+        self.build_btn.setEnabled(can_build)
+
+    def _on_pkg_dropped(self, paths):
+        if paths:
+            self._set_pkg(paths[0])
+
+    def _browse_pkg(self):
+        start_dir = self.settings.get('last_game_dir', str(ROOT / 'inputs'))
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Select Merged RB4 v02.21 PKG', start_dir, 'PS4 Packages (*.pkg)'
+        )
+        if path:
+            self._set_pkg(Path(path))
+
+    def _clear_pkg(self):
+        self._set_pkg(None)
+
+    def _set_deluxe(self, path):
+        self.deluxe_path = Path(path) if path else None
+        if self.deluxe_path is None:
+            self.deluxe_drop.set_filled(False)
+            self.deluxe_file_label.setText('Drop local RB4DX-PS4.zip or click Check for Updates below')
+            self.deluxe_file_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
+            self.clear_dx_btn.setVisible(False)
+        else:
+            self.deluxe_drop.set_filled(True)
+            size_txt = f' ({self.deluxe_path.stat().st_size / (1024**2):.0f} MiB)' if self.deluxe_path.is_file() else ' (folder)'
+            self.deluxe_file_label.setText(self.deluxe_path.name + size_txt)
+            self.deluxe_file_label.setStyleSheet('color: #f8fafc; font-weight: 600;')
+            self.deluxe_file_label.setToolTip(str(self.deluxe_path))
+            self.clear_dx_btn.setVisible(True)
+        self._refresh_state()
+
+    def _on_deluxe_dropped(self, paths):
+        if paths:
+            self.settings['last_deluxe_dir'] = str(Path(paths[0]).parent)
+            self._set_deluxe(paths[0])
+            self.log_message.emit(f'Selected RB4DX Nightly: {paths[0]}')
+
+    def _browse_deluxe_zip(self):
+        start_dir = self.settings.get('last_deluxe_dir', str(ROOT / 'inputs'))
+        path, _ = QFileDialog.getOpenFileName(self, 'Select RB4DX-PS4.zip', start_dir, 'ZIP Archives (*.zip)')
+        if path:
+            self._on_deluxe_dropped([Path(path)])
+
+    def _browse_deluxe_dir(self):
+        start_dir = self.settings.get('last_deluxe_dir', str(ROOT / 'inputs'))
+        path = QFileDialog.getExistingDirectory(self, 'Select Extracted RB4DX Folder', start_dir)
+        if path:
+            self._on_deluxe_dropped([Path(path)])
+
+    def _clear_deluxe(self):
+        self._set_deluxe(None)
+
+    def _browse_packager(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, 'Locate orbis-pub-cmd.exe', str(Path(self.packager_edit.text()).parent), 'Executables (*.exe)'
+        )
+        if path:
+            self.packager_edit.setText(path)
+
+    def _check_updates(self):
+        if self._update_worker is not None:
+            return
+        self.check_updates_btn.setEnabled(False)
+        self.nightly_status_label.setText('Checking GitHub...')
+        local_meta = load_nightly_cache_meta().get('latest')
+        if not local_meta and self.deluxe_path and self.deluxe_path.is_file():
+            local_meta = {'name': self.deluxe_path.name, 'size': self.deluxe_path.stat().st_size}
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            return check_github_updates(pinned_plugin_commit(), local_meta=local_meta)
+
+        self._update_worker = WorkerThread(_task)
+        self._update_worker.succeeded.connect(self._on_updates_checked)
+        self._update_worker.failed.connect(self._on_updates_failed)
+        self._update_worker.finished.connect(self._clear_update_worker)
+        self._update_worker.start()
+
+    def _clear_update_worker(self):
+        self._update_worker = None
+        self.check_updates_btn.setEnabled(True)
+
+    def _on_updates_checked(self, payload):
+        nightly, plugin = payload
+        asset = nightly.primary_ps4_asset
+        self.latest_ps4_asset = asset
+        self.plugin_upstream_changed = plugin.changed
+        self.download_nightly_btn.setEnabled(asset is not None and self._download_worker is None)
+
+        if asset is not None:
+            ts = asset.updated_at.replace('T', ' ').replace('Z', ' UTC') if asset.updated_at else 'unknown'
+            size_mb = asset.size / (1024 * 1024)
+            state = 'Up to date' if asset.matches_local else 'Update available'
+            self.nightly_status_label.setText(
+                f'{asset.name} · {ts} · {size_mb:.1f} MiB · main {nightly.main_commit_short} ({state})'
+            )
+            self.nightly_status_label.setToolTip(
+                f'Commit {nightly.main_commit_short}: {nightly.main_commit_message}\n{asset.download_url}'
+            )
+        else:
+            self.nightly_status_label.setText('No PS4 ZIP asset found on latest release.')
+
+        if plugin.changed:
+            self.plugin_status_badge.set_state(
+                'warn', f'Plugin: upstream {plugin.latest_short} != {plugin.pinned_sha[:7]}', plugin.warning
+            )
+            self.log_message.emit('WARNING: ' + plugin.warning)
+        else:
+            self.plugin_status_badge.set_state('ok', f'Plugin: {plugin.pinned_sha[:7]} (up to date)')
+
+        self._refresh_state()
+
+    def _on_updates_failed(self, err):
+        self.nightly_status_label.setText('Update check failed.')
+        self.error_message.emit(f'GitHub update check failed: {err}')
+
+    def _download_latest_nightly(self):
+        if self.latest_ps4_asset is None or self._download_worker is not None:
+            return
+        asset = self.latest_ps4_asset
+        self.download_nightly_btn.setEnabled(False)
+        self.log_message.emit(f'Downloading {asset.name} into .cache/nightlies/...')
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            return download_nightly_asset(
+                asset,
+                progress_cb=lambda cur, tot: progress_cb(cur, tot, f'Downloading {asset.name}...') if progress_cb else None,
+                cancel_check=cancel_check,
+            )
+
+        self._download_worker = WorkerThread(_task)
+        self._download_worker.progress.connect(self.progress_changed.emit)
+        self._download_worker.succeeded.connect(self._on_nightly_downloaded)
+        self._download_worker.failed.connect(self._on_download_failed)
+        self._download_worker.finished.connect(self._clear_download_worker)
+        self._download_worker.start()
+
+    def _clear_download_worker(self):
+        self._download_worker = None
+        self.download_nightly_btn.setEnabled(self.latest_ps4_asset is not None)
+
+    def _on_nightly_downloaded(self, entry):
+        self._set_deluxe(entry['path'])
+        self.log_message.emit(f"Downloaded {entry['name']} (SHA-256: {entry['sha256']})")
+        self.progress_changed.emit(1, 1, f"Downloaded {entry['name']}")
+
+    def _on_download_failed(self, err):
+        self.error_message.emit(f'Nightly download failed: {err}')
+
+    def _handle_worker_log(self, line):
+        if line.strip().startswith('WARNING:'):
+            self._build_warnings.append(line.strip())
+            self.warning_banner.setText(
+                f'{len(self._build_warnings)} non-fatal warning(s) recorded (see build-report.json / log): '
+                f'{self._build_warnings[-1]}'
+            )
+            self.warning_banner.setVisible(True)
+            self.warning_message.emit(line)
+        else:
+            self.log_message.emit(line)
+
+    def _start_update(self):
+        if self._worker is not None:
+            return
+        replace = self.replace_cb.isEnabled() and self.replace_cb.isChecked()
+        self.last_output_dir = None
+        self._build_warnings = []
+        self.warning_banner.setVisible(False)
+        self.open_out_btn.setEnabled(False)
+        self.build_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+        self.busy_changed.emit(True)
+
+        pkg_info = self.pkg_info
+        deluxe_path = self.deluxe_path
+        packager = Path(self.packager_edit.text().strip())
+        distro = self.distro_edit.text().strip() or None
+        skip_apt = self.skip_apt_cb.isChecked()
+        keep_cache = self.keep_staging_cb.isChecked()
+        standalone_app = self.standalone_app_cb.isChecked()
+        allow_sfo_mismatch = self.allow_sfo_mismatch_cb.isChecked()
+        keep_redundant_files = self.keep_redundant_files_cb.isChecked()
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            return run_rb4dx_updater_task(
+                pkg_info=pkg_info,
+                deluxe_path=deluxe_path,
+                packager_path=packager,
+                distro=distro,
+                skip_system_packages=skip_apt,
+                keep_staging_cache=keep_cache,
+                replace_in_place=replace,
+                standalone_app=standalone_app,
+                allow_sfo_mismatch=allow_sfo_mismatch,
+                keep_redundant_files=keep_redundant_files,
+                log_cb=log_cb,
+                step_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+
+        self._worker = WorkerThread(_task)
+        self._worker.log_line.connect(self._handle_worker_log)
+        self._worker.progress.connect(self.progress_changed.emit)
+        self._worker.succeeded.connect(self._on_build_done)
+        self._worker.failed.connect(self._on_build_failed)
+        self._worker.finished.connect(self._on_build_finished)
+        self._worker.start()
+
+    def _cancel_build(self):
+        if self._worker is not None:
+            self._worker.request_cancel()
+            self.cancel_btn.setEnabled(False)
+
+    def _on_build_done(self, dest):
+        self.last_output_dir = Path(dest)
+        self.open_out_btn.setEnabled(self.last_output_dir.exists())
+        warn_suffix = f' ({len(self._build_warnings)} warning(s))' if self._build_warnings else ''
+        self.progress_changed.emit(1, 1, f'Update complete: {self.last_output_dir.name}{warn_suffix}')
+        self._refresh_eboot_cache_label()
+
+    def _on_build_failed(self, err):
+        self.error_message.emit(f'RB4DX update failed: {err}')
+        QMessageBox.critical(self, 'Update Failed', str(err))
+
+    def _on_build_finished(self):
+        self._worker = None
+        self.cancel_btn.setEnabled(False)
+        self.busy_changed.emit(False)
+        self._refresh_state()
+
+    def _open_output(self):
+        if self.last_output_dir and self.last_output_dir.exists():
+            os.startfile(str(self.last_output_dir))

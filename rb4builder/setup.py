@@ -2,10 +2,79 @@ from pathlib import Path, PurePosixPath
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import urllib.request
 from .common import ROOT, LOCK, read_json, run, sha256, wsl, write_json
+
+PREFERRED_UBUNTU_DISTROS = ('Ubuntu-24.04', 'Ubuntu-22.04', 'Ubuntu')
+WSL_INSTALL_HINT = (
+    'No Ubuntu WSL distribution is installed. Install Ubuntu 24.04 in an elevated PowerShell with:\n'
+    '  wsl --install -d Ubuntu-24.04'
+)
+
+
+def parse_wsl_distro_list(raw):
+    """Parse `wsl -l -q` output (UTF-16LE with null bytes, UTF-8, or str) into clean distro names."""
+    if isinstance(raw, bytes):
+        if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+            text = raw.decode('utf-16', errors='replace')
+        elif b'\x00' in raw:
+            text = raw.decode('utf-16-le', errors='replace')
+        else:
+            text = raw.decode('utf-8', errors='replace')
+    else:
+        text = str(raw or '')
+    text = text.replace('\x00', '').lstrip('\ufeff')
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def select_ubuntu_distro(distros):
+    """Pick the best installed Ubuntu WSL distro, preferring Ubuntu-24.04 / Ubuntu-22.04 / Ubuntu."""
+    cleaned = [name.strip() for name in (distros or []) if str(name).strip()]
+    if not cleaned:
+        raise RuntimeError(WSL_INSTALL_HINT)
+    by_lower = {name.lower(): name for name in cleaned}
+    for preferred in PREFERRED_UBUNTU_DISTROS:
+        match = by_lower.get(preferred.lower())
+        if match:
+            return match
+    for name in cleaned:
+        if name.lower().startswith('ubuntu'):
+            return name
+    raise RuntimeError(
+        f'No Ubuntu WSL distribution found (installed: {", ".join(cleaned)}).\n'
+        'Install Ubuntu 24.04 with:\n'
+        '  wsl --install -d Ubuntu-24.04\n'
+        'or pass --distro <name> explicitly.'
+    )
+
+
+def detect_wsl_distro():
+    """Run `wsl -l -q` and automatically select the preferred installed Ubuntu distro."""
+    options = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE}
+    if os.name == 'nt':
+        options['creationflags'] = subprocess.CREATE_NO_WINDOW
+    try:
+        result = subprocess.run(['wsl', '-l', '-q'], **options)
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            'WSL (wsl.exe) is not installed or not on PATH.\n'
+            'Install Ubuntu 24.04 in an elevated PowerShell with:\n'
+            '  wsl --install -d Ubuntu-24.04'
+        ) from exc
+    distros = parse_wsl_distro_list(result.stdout or b'')
+    if result.returncode != 0 and not distros:
+        raise RuntimeError(WSL_INSTALL_HINT)
+    return select_ubuntu_distro(distros)
+
+
+def resolve_wsl_distro(distro=None):
+    """Return an explicit WSL distro name if provided, otherwise auto-detect an installed Ubuntu distro."""
+    if distro is not None and str(distro).strip():
+        return str(distro).strip()
+    return detect_wsl_distro()
 
 
 def checkout(name, source):
@@ -70,13 +139,15 @@ def sysroot(spec):
     return destination
 
 
-def install(distro='Ubuntu', skip_system_packages=False):
+def install(distro=None, skip_system_packages=False):
     if os.name != 'nt':
         raise RuntimeError('This version of the builder runs on Windows with Ubuntu WSL.')
     if sys.version_info < (3, 11):
         raise RuntimeError('Python 3.11 or later is required.')
     if not shutil.which('git'):
         raise RuntimeError('Install Git for Windows and reopen PowerShell.')
+    distro = resolve_wsl_distro(distro)
+    print(f'Using WSL distribution: {distro}', flush=True)
     wsl(distro, 'true', capture=True)
     if not skip_system_packages:
         print('Preparing compilers and .NET 8 in WSL (sudo may prompt for your password)...', flush=True)

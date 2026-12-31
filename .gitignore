@@ -1,5 +1,8 @@
 # Inputs, generated game data, tools and local configuration never belong in Git.
 inputs/**
+inputs/*.pkg
+inputs/*.zip
+inputs/tools/
 !inputs/README.md
 tools/**
 !tools/make_release.py

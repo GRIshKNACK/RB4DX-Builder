@@ -509,8 +509,13 @@ class BasePkgOverridePreflightTests(unittest.TestCase):
         self.update_path.write_bytes(update_pkg)
         base_sha = hashlib.sha256(base_pkg).hexdigest()
         update_sha = hashlib.sha256(update_pkg).hexdigest()
-        with self.assertRaisesRegex(ValueError, 'CATEGORY'):
-            preflight(self.values, allow_base_sha256=base_sha, allow_update_sha256=update_sha)
+        with self.assertRaisesRegex(ValueError, 'CATEGORY') as ctx:
+            with patch('sys.stdout', io.StringIO()) as out:
+                preflight(self.values, allow_base_sha256=base_sha, allow_update_sha256=update_sha)
+        msg = str(ctx.exception)
+        self.assertIn('--standalone-app --allow-sfo-mismatch', msg)
+        self.assertIn('Standalone App mode in the GUI', msg)
+        self.assertIn('--standalone-app --allow-sfo-mismatch', out.getvalue())
         stdout = io.StringIO()
         with patch('sys.stdout', stdout):
             evidence = preflight(self.values, allow_base_sha256=base_sha, allow_update_sha256=update_sha,
@@ -1279,6 +1284,87 @@ class BuildReportAndCliTests(unittest.TestCase):
         self.assertIn('dx_prefixes[4][24]', fs_src)
         self.assertIn('STREAM_FD_BASE', fs_src)
         self.assertIn('if (!is_stream_fd(fd)) return -1;', fs_src)
+
+
+class WslAndFriendlyErrorTests(unittest.TestCase):
+    def test_wsl_distro_auto_detection_utf16le_priority_and_missing_hint(self):
+        import subprocess
+        from rb4builder import setup as setup_mod
+
+        # UTF-16LE with BOM + null bytes + CRLF + non-Ubuntu distros -> prefers Ubuntu-24.04
+        raw_utf16 = ('docker-desktop\r\nUbuntu\r\nUbuntu-22.04\r\nUbuntu-24.04\r\n').encode('utf-16-le')
+        self.assertEqual(
+            setup_mod.parse_wsl_distro_list(b'\xff\xfe' + raw_utf16),
+            ['docker-desktop', 'Ubuntu', 'Ubuntu-22.04', 'Ubuntu-24.04'],
+        )
+        self.assertEqual(
+            setup_mod.parse_wsl_distro_list(raw_utf16),
+            ['docker-desktop', 'Ubuntu', 'Ubuntu-22.04', 'Ubuntu-24.04'],
+        )
+        self.assertEqual(
+            setup_mod.select_ubuntu_distro(['docker-desktop', 'Ubuntu', 'Ubuntu-22.04', 'Ubuntu-24.04']),
+            'Ubuntu-24.04',
+        )
+        self.assertEqual(
+            setup_mod.select_ubuntu_distro(['Debian', 'Ubuntu', 'Ubuntu-22.04']),
+            'Ubuntu-22.04',
+        )
+        self.assertEqual(
+            setup_mod.select_ubuntu_distro(['Debian', 'Ubuntu']),
+            'Ubuntu',
+        )
+        self.assertEqual(
+            setup_mod.select_ubuntu_distro(['Debian', 'Ubuntu-20.04']),
+            'Ubuntu-20.04',
+        )
+
+        # No distros installed -> clear hint with wsl --install -d Ubuntu-24.04
+        with self.assertRaisesRegex(RuntimeError, r'wsl --install -d Ubuntu-24\.04'):
+            setup_mod.select_ubuntu_distro([])
+
+        # Non-Ubuntu only -> clear hint
+        with self.assertRaisesRegex(RuntimeError, r'wsl --install -d Ubuntu-24\.04'):
+            setup_mod.select_ubuntu_distro(['Debian', 'Alpine'])
+
+        # detect_wsl_distro parses subprocess UTF-16LE output cleanly
+        fake_proc = subprocess.CompletedProcess(['wsl', '-l', '-q'], 0, stdout=raw_utf16, stderr=b'')
+        with patch('rb4builder.setup.subprocess.run', return_value=fake_proc):
+            self.assertEqual(setup_mod.detect_wsl_distro(), 'Ubuntu-24.04')
+            self.assertEqual(setup_mod.resolve_wsl_distro(None), 'Ubuntu-24.04')
+            self.assertEqual(setup_mod.resolve_wsl_distro('  '), 'Ubuntu-24.04')
+            self.assertEqual(setup_mod.resolve_wsl_distro('Ubuntu-Custom'), 'Ubuntu-Custom')
+
+        # Empty / failing wsl -l -q raises clear install hint
+        empty_proc = subprocess.CompletedProcess(['wsl', '-l', '-q'], 1, stdout=b'', stderr=b'')
+        with patch('rb4builder.setup.subprocess.run', return_value=empty_proc):
+            with self.assertRaisesRegex(RuntimeError, r'wsl --install -d Ubuntu-24\.04'):
+                setup_mod.detect_wsl_distro()
+
+        # Missing wsl.exe raises clear install hint
+        with patch('rb4builder.setup.subprocess.run', side_effect=FileNotFoundError('wsl')):
+            with self.assertRaisesRegex(RuntimeError, r'wsl --install -d Ubuntu-24\.04'):
+                setup_mod.detect_wsl_distro()
+
+    def test_friendly_encrypted_pkg_error_formatting(self):
+        for raw in (
+            'System.Exception: fake key valid: False, zero passcode valid: False',
+            'Error: zero passcode valid: False while opening PFS',
+            'LibOrbisPkg.PFS.InvalidPfsException: Invalid PFS superblock at 0x10000',
+        ):
+            with self.subTest(raw=raw):
+                friendly = pipeline.format_pkgtool_error(raw, pkg_label='retail-DP.pkg')
+                self.assertIsNotNone(friendly)
+                self.assertIn('Encrypted retail PSN PKG', friendly)
+                self.assertIn('-DP', friendly)
+                self.assertIn('decrypted FPKG', friendly)
+                self.assertIn('retail-DP.pkg', friendly)
+
+        self.assertIsNone(pipeline.format_pkgtool_error('Ordinary unrelated IO error'))
+
+    def test_builder_cli_defaults_distro_to_none_for_autodetect(self):
+        with patch('rb4builder.setup.install') as mock_install:
+            builder.main(['setup'])
+        mock_install.assert_called_once_with(None, False)
 
 
 if __name__ == '__main__':

@@ -32,7 +32,8 @@ def main(argv=None):
                         help='Build a standalone full-app pkg_ps4_app PKG from a merged gd/02.21 input instead of pkg_ps4_patch')
     parser.add_argument('--reuse-work', metavar='DIR',
                         help='Reuse verified compiled eboot.bin and staged Deluxe assets from a prior .work folder')
-    parser.add_argument('--distro', default='Ubuntu', help='WSL Ubuntu distribution name')
+    parser.add_argument('--distro', default=None,
+                        help='WSL Ubuntu distribution name (auto-detected via wsl -l -q if omitted)')
     parser.add_argument('--skip-system-packages', action='store_true', help='Skip apt; requires tools to be preinstalled')
     parser.add_argument('--compile-only', action='store_true', help='Compile and statically audit eboot.bin without building a PKG')
     args = parser.parse_args(argv)

@@ -1,0 +1,336 @@
+"""Tab 2 — Focused DLC Merger (CATEGORY=ac -> combined pkg_ps4_ac_data PKG)."""
+from pathlib import Path
+import os
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QMessageBox, QPushButton, QSpinBox, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+from ..common import ROOT
+from .dlc import (
+    build_dlc_merged_pkgs, inspect_dlc_pkg, is_rivals_expansion_cid,
+    plan_dlc_batches, resolve_dlc_duplicates,
+)
+from .widgets import DropZoneFrame, WorkerThread
+
+
+class DlcMergerTab(QWidget):
+    log_message = Signal(str)
+    error_message = Signal(str)
+    progress_changed = Signal(int, int, str)
+    busy_changed = Signal(bool)
+
+    def __init__(self, settings, parent=None):
+        super().__init__(parent)
+        self.settings = settings
+        self.items = []
+        self.last_output_dir = None
+        self._inspect_worker = None
+        self._build_worker = None
+        self._updating_table = False
+        self._build_ui()
+
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 12)
+        layout.setSpacing(10)
+
+        # Toolbar
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(8)
+        add_files_btn = QPushButton('Add Files')
+        add_files_btn.clicked.connect(self._browse_files)
+        add_folder_btn = QPushButton('Add Folder')
+        add_folder_btn.clicked.connect(self._browse_folder)
+        remove_btn = QPushButton('Remove')
+        remove_btn.clicked.connect(self._remove_selected)
+        clear_btn = QPushButton('Clear')
+        clear_btn.clicked.connect(self._clear_all)
+        hint = QLabel('Drop PS4 DLC (.pkg) files or folders below — unlockers and duplicates auto-uncheck.')
+        hint.setStyleSheet('color: #94a3b8; font-size: 12px;')
+        toolbar.addWidget(add_files_btn)
+        toolbar.addWidget(add_folder_btn)
+        toolbar.addWidget(remove_btn)
+        toolbar.addWidget(clear_btn)
+        toolbar.addSpacing(8)
+        toolbar.addWidget(hint, 1)
+        layout.addLayout(toolbar)
+
+        # Single drag-and-drop list/table container
+        self.drop_zone = DropZoneFrame(accept_dirs=True, extensions={'.pkg'})
+        self.drop_zone.paths_dropped.connect(self._enqueue_paths)
+        self.drop_zone._layout.setContentsMargins(6, 6, 6, 6)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(['Keep', 'Filename', 'Content ID', 'Songs / Size', 'Status'])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.itemChanged.connect(self._on_item_changed)
+        self.drop_zone._layout.addWidget(self.table, 1)
+        layout.addWidget(self.drop_zone, 1)
+
+        # Simple Output Bar
+        out_card = QFrame()
+        out_card.setObjectName('Card')
+        out_layout = QVBoxLayout(out_card)
+        out_layout.setContentsMargins(12, 10, 12, 10)
+        out_layout.setSpacing(8)
+
+        cfg_row = QHBoxLayout()
+        cfg_row.setSpacing(8)
+        cfg_row.addWidget(QLabel('Pack Name:'))
+        self.title_edit = QLineEdit(self.settings.get('dlc_pack_title', 'RB4DX Merged DLC Pack'))
+        cfg_row.addWidget(self.title_edit, 2)
+        cfg_row.addWidget(QLabel('Content ID:'))
+        self.cid_edit = QLineEdit(self.settings.get('dlc_content_id', 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'))
+        cfg_row.addWidget(self.cid_edit, 2)
+        cfg_row.addWidget(QLabel('Split (GiB):'))
+        self.split_spin = QSpinBox()
+        self.split_spin.setRange(0, 100)
+        self.split_spin.setSpecialValueText('Off')
+        self.split_spin.setValue(int(self.settings.get('dlc_max_split_gib', 20)))
+        self.split_spin.valueChanged.connect(self._update_summary)
+        cfg_row.addWidget(self.split_spin)
+        out_layout.addLayout(cfg_row)
+
+        act_row = QHBoxLayout()
+        act_row.setSpacing(10)
+        self.summary_label = QLabel('No DLC PKGs loaded.')
+        self.summary_label.setStyleSheet('color: #94a3b8; font-weight: 600;')
+        self.build_btn = QPushButton('Merge DLC')
+        self.build_btn.setObjectName('PrimaryButton')
+        self.build_btn.setEnabled(False)
+        self.build_btn.clicked.connect(self._start_merge)
+        self.cancel_btn = QPushButton('Cancel')
+        self.cancel_btn.setObjectName('DangerButton')
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self._cancel_merge)
+        self.open_out_btn = QPushButton('Open Output')
+        self.open_out_btn.setEnabled(False)
+        self.open_out_btn.clicked.connect(self._open_output)
+        act_row.addWidget(self.summary_label, 1)
+        act_row.addWidget(self.build_btn)
+        act_row.addWidget(self.cancel_btn)
+        act_row.addWidget(self.open_out_btn)
+        out_layout.addLayout(act_row)
+        layout.addWidget(out_card)
+
+    def collect_settings(self):
+        return {
+            'dlc_content_id': self.cid_edit.text().strip(),
+            'dlc_pack_title': self.title_edit.text().strip(),
+            'dlc_max_split_gib': self.split_spin.value(),
+        }
+
+    def _browse_files(self):
+        start_dir = self.settings.get('last_dlc_dir', str(ROOT / 'inputs'))
+        files, _ = QFileDialog.getOpenFileNames(self, 'Add PS4 DLC PKGs', start_dir, 'PS4 Packages (*.pkg)')
+        if files:
+            self.settings['last_dlc_dir'] = str(Path(files[0]).parent)
+            self._enqueue_paths([Path(f) for f in files])
+
+    def _browse_folder(self):
+        start_dir = self.settings.get('last_dlc_dir', str(ROOT / 'inputs'))
+        folder = QFileDialog.getExistingDirectory(self, 'Add Folder of DLC PKGs', start_dir)
+        if folder:
+            self.settings['last_dlc_dir'] = folder
+            self._enqueue_paths([Path(folder)])
+
+    def _enqueue_paths(self, paths):
+        pkg_files = []
+        existing = {it.path.resolve() for it in self.items}
+        for p in paths:
+            p = Path(p)
+            if p.is_dir():
+                for child in sorted(p.rglob('*.pkg')):
+                    if child.resolve() not in existing:
+                        pkg_files.append(child)
+                        existing.add(child.resolve())
+            elif p.is_file() and p.suffix.lower() == '.pkg' and p.resolve() not in existing:
+                pkg_files.append(p)
+                existing.add(p.resolve())
+        if not pkg_files or self._inspect_worker is not None:
+            return
+
+        packager = self.settings.get('last_packager', str(ROOT / 'inputs/tools/orbis-pub-cmd.exe'))
+        distro = self.settings.get('wsl_distro', 'Ubuntu-24.04')
+        self.log_message.emit(f'Scanning {len(pkg_files)} DLC PKG(s)...')
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            found = []
+            for idx, fp in enumerate(pkg_files, 1):
+                if cancel_check and cancel_check():
+                    break
+                found.append(inspect_dlc_pkg(fp, packager=packager, distro=distro))
+                if progress_cb:
+                    progress_cb(idx, len(pkg_files), f'Scanned {fp.name}')
+            return found
+
+        self._inspect_worker = WorkerThread(_task)
+        self._inspect_worker.progress.connect(self.progress_changed.emit)
+        self._inspect_worker.succeeded.connect(self._on_inspected)
+        self._inspect_worker.failed.connect(lambda e: self.error_message.emit(f'DLC scan failed: {e}'))
+        self._inspect_worker.finished.connect(self._clear_inspect_worker)
+        self._inspect_worker.start()
+
+    def _clear_inspect_worker(self):
+        self._inspect_worker = None
+
+    def _on_inspected(self, new_items):
+        self.items.extend(new_items)
+        resolve_dlc_duplicates(self.items)
+        self._refresh_table()
+
+    def _refresh_table(self):
+        self._updating_table = True
+        try:
+            self.table.setRowCount(len(self.items))
+            self.drop_zone.set_filled(bool(self.items))
+            for row, it in enumerate(self.items):
+                keep_item = QTableWidgetItem()
+                keep_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                keep_item.setCheckState(Qt.Checked if it.keep else Qt.Unchecked)
+                # Lock only hard errors and the Rivals expansion key; allow manual toggle on all other packs
+                if it.error or is_rivals_expansion_cid(it.content_id):
+                    keep_item.setFlags(Qt.ItemIsSelectable)
+                self.table.setItem(row, 0, keep_item)
+
+                if it.error:
+                    status = it.error
+                elif it.is_entitlement:
+                    status = (
+                        'Rivals key (install separately — skipped)'
+                        if is_rivals_expansion_cid(it.content_id)
+                        else 'Unlocker (excluded)'
+                    )
+                elif it.duplicate_songs:
+                    status = f'Duplicate of {it.duplicate_of}'
+                else:
+                    status = 'Ready'
+
+                size_mb = it.size / (1024 * 1024)
+                if it.song_shortnames:
+                    songs = ', '.join(it.song_shortnames[:2])
+                    if len(it.song_shortnames) > 2:
+                        songs += f' +{len(it.song_shortnames) - 2}'
+                    songs_size = f'{songs} · {size_mb:.1f} MiB'
+                else:
+                    songs_size = f'{size_mb:.1f} MiB'
+
+                for col, text in enumerate((it.path.name, it.content_id or '—', songs_size, status), 1):
+                    cell = QTableWidgetItem(text)
+                    if it.error and 'passcode' in it.error.lower():
+                        cell.setForeground(Qt.yellow)
+                    elif it.error or it.is_entitlement:
+                        cell.setForeground(Qt.gray)
+                    elif it.duplicate_songs:
+                        cell.setForeground(Qt.yellow)
+                    if it.entitlement_reason:
+                        cell.setToolTip(it.entitlement_reason)
+                    self.table.setItem(row, col, cell)
+        finally:
+            self._updating_table = False
+        self._update_summary()
+
+    def _on_item_changed(self, item):
+        if self._updating_table or item.column() != 0:
+            return
+        row = item.row()
+        if 0 <= row < len(self.items):
+            self.items[row].keep = item.checkState() == Qt.Checked
+            self._update_summary()
+
+    def _update_summary(self):
+        kept = [it for it in self.items if it.keep and not it.error and not is_rivals_expansion_cid(it.content_id)]
+        excluded = sum(1 for it in self.items if it.is_entitlement and not it.keep)
+        dupes = sum(1 for it in self.items if it.duplicate_songs)
+        total_bytes = sum(it.size for it in kept)
+        batches = plan_dlc_batches(self.items, max_split_bytes=self.split_spin.value() * (1024 ** 3))
+        if not self.items:
+            self.summary_label.setText('No DLC PKGs loaded.')
+        else:
+            self.summary_label.setText(
+                f'{len(kept)} selected ({total_bytes / (1024**3):.2f} GiB → {len(batches)} PKG) · '
+                f'{excluded} unlocker(s) · {dupes} duplicate(s)'
+            )
+        self.build_btn.setEnabled(bool(kept) and self._build_worker is None)
+
+    def _remove_selected(self):
+        rows = sorted({idx.row() for idx in self.table.selectionModel().selectedRows()}, reverse=True)
+        for r in rows:
+            self.items.pop(r)
+        resolve_dlc_duplicates(self.items)
+        self._refresh_table()
+
+    def _clear_all(self):
+        self.items = []
+        self._refresh_table()
+
+    def _start_merge(self):
+        if self._build_worker is not None:
+            return
+        cid = self.cid_edit.text().strip()
+        if len(cid) != 36:
+            QMessageBox.warning(self, 'Invalid Content ID', 'PS4 Content ID must be 36 characters (e.g. UP8802-CUSA02084_00-RB4DXDLCMEGA0001).')
+            return
+        self.last_output_dir = None
+        self.open_out_btn.setEnabled(False)
+        self.build_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
+        self.busy_changed.emit(True)
+
+        packager = self.settings.get('last_packager', str(ROOT / 'inputs/tools/orbis-pub-cmd.exe'))
+        distro = self.settings.get('wsl_distro', 'Ubuntu-24.04')
+        title = self.title_edit.text().strip() or 'RB4DX Merged DLC Pack'
+        split_gib = self.split_spin.value()
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            return build_dlc_merged_pkgs(
+                list(self.items),
+                content_id_base=cid,
+                pack_title=title,
+                max_split_gib=split_gib,
+                packager=packager,
+                distro=distro,
+                log_cb=log_cb,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+
+        self._build_worker = WorkerThread(_task)
+        self._build_worker.log_line.connect(self.log_message.emit)
+        self._build_worker.progress.connect(self.progress_changed.emit)
+        self._build_worker.succeeded.connect(self._on_merge_done)
+        self._build_worker.failed.connect(self._on_merge_failed)
+        self._build_worker.finished.connect(self._on_merge_finished)
+        self._build_worker.start()
+
+    def _cancel_merge(self):
+        if self._build_worker is not None:
+            self._build_worker.request_cancel()
+            self.cancel_btn.setEnabled(False)
+
+    def _on_merge_done(self, payload):
+        dest, outputs = payload
+        self.last_output_dir = Path(dest)
+        self.open_out_btn.setEnabled(self.last_output_dir.exists())
+        self.progress_changed.emit(1, 1, f'Merged {len(outputs)} DLC PKG(s)')
+
+    def _on_merge_failed(self, err):
+        self.error_message.emit(f'DLC merge failed: {err}')
+        QMessageBox.critical(self, 'DLC Merge Failed', str(err))
+
+    def _on_merge_finished(self):
+        self._build_worker = None
+        self.cancel_btn.setEnabled(False)
+        self.busy_changed.emit(False)
+        self._update_summary()
+
+    def _open_output(self):
+        if self.last_output_dir and self.last_output_dir.exists():
+            os.startfile(str(self.last_output_dir))

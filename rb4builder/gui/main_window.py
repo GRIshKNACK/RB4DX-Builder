@@ -1,0 +1,101 @@
+"""Main window assembling the 4 streamlined tabs and collapsed-by-default log drawer."""
+import base64
+from PySide6.QtCore import QByteArray
+from PySide6.QtWidgets import (
+    QHBoxLayout, QLabel, QMainWindow, QTabWidget, QVBoxLayout, QWidget,
+)
+from . import GUI_VERSION
+from .settings import load_settings, save_settings
+from .tab_dlc import DlcMergerTab
+from .tab_merger import GameMergerTab
+from .tab_updater import UpdaterTab
+from .tab_utilities import UtilitiesTab
+from .theme import DARK_STYLESHEET
+from .widgets import CollapsibleLogDrawer
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings_path=None):
+        super().__init__()
+        self._settings_path = settings_path
+        self.settings = load_settings(settings_path) if settings_path else load_settings()
+        self.setWindowTitle(f'RB4DX PKG Builder  v{GUI_VERSION}')
+        self.setMinimumSize(940, 620)
+        self.setStyleSheet(DARK_STYLESHEET)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(16, 12, 16, 10)
+        root.setSpacing(8)
+
+        header = QHBoxLayout()
+        title = QLabel('RB4DX PKG Builder')
+        title.setStyleSheet('font-size: 17px; font-weight: 700; color: #f8fafc;')
+        header.addWidget(title)
+        header.addStretch()
+        root.addLayout(header)
+
+        self.tabs = QTabWidget()
+        self.updater_tab = UpdaterTab(self.settings)
+        self.merger_tab = GameMergerTab(self.settings)
+        self.dlc_tab = DlcMergerTab(self.settings)
+        self.utilities_tab = UtilitiesTab(self.settings)
+        self.tabs.addTab(self.updater_tab, 'RB4DX Updater')
+        self.tabs.addTab(self.merger_tab, 'Game Merger')
+        self.tabs.addTab(self.dlc_tab, 'DLC Merger')
+        self.tabs.addTab(self.utilities_tab, 'Utilities')
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        root.addWidget(self.tabs, 1)
+
+        # Collapsed by default; auto-expands only on error
+        self.log_drawer = CollapsibleLogDrawer(expanded=bool(self.settings.get('log_drawer_open', False)))
+        root.addWidget(self.log_drawer)
+
+        for tab in (self.updater_tab, self.merger_tab):
+            tab.log_message.connect(self.log_drawer.append_log)
+            tab.warning_message.connect(self.log_drawer.append_warning)
+            tab.status_message.connect(self.log_drawer.status_label.setText)
+            tab.error_message.connect(self.log_drawer.append_error)
+            tab.progress_changed.connect(self.log_drawer.set_progress)
+
+        self.dlc_tab.log_message.connect(self.log_drawer.append_log)
+        self.dlc_tab.error_message.connect(self.log_drawer.append_error)
+        self.dlc_tab.progress_changed.connect(self.log_drawer.set_progress)
+
+        self.utilities_tab.log_message.connect(self.log_drawer.append_log)
+        self.utilities_tab.error_message.connect(self.log_drawer.append_error)
+
+        self._restore_geometry()
+
+    def _on_tab_changed(self, index):
+        if index == 3:
+            self.utilities_tab.refresh_workspace()
+
+    def _restore_geometry(self):
+        encoded = self.settings.get('window_geometry') or ''
+        if encoded:
+            try:
+                raw = base64.b64decode(encoded.encode('ascii'))
+                self.restoreGeometry(QByteArray(raw))
+                return
+            except Exception:
+                pass
+        self.resize(1000, 660)
+
+    def persist_settings(self):
+        updated = dict(self.settings)
+        updated.update(self.updater_tab.collect_settings())
+        updated.update(self.merger_tab.collect_settings())
+        updated.update(self.dlc_tab.collect_settings())
+        updated.update(self.utilities_tab.collect_settings())
+        updated['log_drawer_open'] = self.log_drawer.is_expanded()
+        updated['window_geometry'] = base64.b64encode(bytes(self.saveGeometry())).decode('ascii')
+        if self._settings_path:
+            save_settings(updated, self._settings_path)
+        else:
+            save_settings(updated)
+
+    def closeEvent(self, event):
+        self.persist_settings()
+        super().closeEvent(event)

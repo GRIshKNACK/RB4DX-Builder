@@ -334,6 +334,22 @@ def preflight(values, allow_base_sha256=None, allow_update_sha256=None,
             if mismatches:
                 detail = f'{key} PARAM_SFO does not match expected profile: ' + ', '.join(mismatches)
                 if not sfo_override:
+                    is_merged_full_app = (
+                        not standalone
+                        and key == 'update_pkg'
+                        and summary.get('CATEGORY') == 'gd'
+                        and (summary.get('VERSION') == expected['app_version']
+                             or summary.get('APP_VER') == expected['app_version'])
+                    )
+                    if is_merged_full_app:
+                        msg = (
+                            f"{detail}. Your {path.name} is a pre-merged standalone full-app FPKG "
+                            f"(CATEGORY='gd', VERSION={summary.get('VERSION')!r}), not a separate patch PKG (CATEGORY='gp').\n"
+                            'Re-run with --standalone-app --allow-sfo-mismatch '
+                            '(or enable Standalone App mode in the GUI).'
+                        )
+                        print(msg, flush=True)
+                        raise ValueError(msg)
                     mode_hint = (
                         'Standalone app mode (--standalone-app) expects a merged gd/02.21 full-app PKG'
                         if standalone else

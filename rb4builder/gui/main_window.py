@@ -1,9 +1,11 @@
 """Main window assembling the 4 streamlined tabs and collapsed-by-default log drawer."""
 import base64
-from PySide6.QtCore import QByteArray
+from PySide6.QtCore import QByteArray, QRect, Qt
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QMainWindow, QTabWidget, QVBoxLayout, QWidget,
+    QFrame, QHBoxLayout, QLabel, QMainWindow, QTabWidget, QVBoxLayout, QWidget,
 )
+from ..common import ROOT
 from . import GUI_VERSION
 from .settings import load_settings, save_settings
 from .tab_dlc import DlcMergerTab
@@ -13,14 +15,44 @@ from .tab_utilities import UtilitiesTab
 from .theme import DARK_STYLESHEET
 from .widgets import CollapsibleLogDrawer
 
+BANNER_PATH = ROOT / 'docs/images/banner.png'
+
+
+def load_trimmed_banner_pixmap(path=BANNER_PATH):
+    """Load docs/images/banner.png and trim uniform black top/bottom letterbox margins in memory."""
+    if not path.is_file():
+        return QPixmap()
+    img = QImage(str(path))
+    if img.isNull():
+        return QPixmap()
+    img = img.convertToFormat(QImage.Format_RGB32)
+    w, h = img.width(), img.height()
+    # Sample rows to find non-black logo bounds cleanly and quickly
+    step_x = max(1, w // 256)
+    top, bottom = 0, h - 1
+    for y in range(h):
+        if any((img.pixel(x, y) & 0xFFFFFF) > 0x101010 for x in range(0, w, step_x)):
+            top = y
+            break
+    for y in range(h - 1, top, -1):
+        if any((img.pixel(x, y) & 0xFFFFFF) > 0x101010 for x in range(0, w, step_x)):
+            bottom = y
+            break
+    pad = max(16, (bottom - top) // 12)
+    crop_top = max(0, top - pad)
+    crop_bot = min(h - 1, bottom + pad)
+    if crop_bot > crop_top:
+        img = img.copy(QRect(0, crop_top, w, crop_bot - crop_top + 1))
+    return QPixmap.fromImage(img)
+
 
 class MainWindow(QMainWindow):
     def __init__(self, settings_path=None):
         super().__init__()
         self._settings_path = settings_path
         self.settings = load_settings(settings_path) if settings_path else load_settings()
-        self.setWindowTitle(f'RB4DX PKG Builder  v{GUI_VERSION}')
-        self.setMinimumSize(940, 620)
+        self.setWindowTitle(f'RB4DX PKGDX  v{GUI_VERSION}')
+        self.setMinimumSize(940, 680)
         self.setStyleSheet(DARK_STYLESHEET)
 
         central = QWidget()
@@ -29,12 +61,27 @@ class MainWindow(QMainWindow):
         root.setContentsMargins(16, 12, 16, 10)
         root.setSpacing(8)
 
-        header = QHBoxLayout()
-        title = QLabel('RB4DX PKG Builder')
-        title.setStyleSheet('font-size: 17px; font-weight: 700; color: #f8fafc;')
-        header.addWidget(title)
-        header.addStretch()
-        root.addLayout(header)
+        self._banner_pixmap = load_trimmed_banner_pixmap()
+        self.banner_frame = QFrame()
+        self.banner_frame.setStyleSheet(
+            'QFrame { background-color: #000000; border: 1px solid #1e293b; border-radius: 8px; }'
+        )
+        banner_layout = QHBoxLayout(self.banner_frame)
+        banner_layout.setContentsMargins(14, 6, 14, 6)
+        self.banner_label = QLabel()
+        self.banner_label.setAlignment(Qt.AlignCenter)
+        self.banner_label.setStyleSheet('border: none; background: transparent;')
+        if not self._banner_pixmap.isNull():
+            self.banner_label.setFixedHeight(78)
+            banner_layout.addWidget(self.banner_label, 1)
+            root.addWidget(self.banner_frame)
+            self._update_banner_pixmap()
+        else:
+            self.banner_label.setText('RB4DX PKGDX')
+            self.banner_label.setStyleSheet('font-size: 18px; font-weight: 700; color: #f8fafc; border: none;')
+            banner_layout.addWidget(self.banner_label)
+            banner_layout.addStretch()
+            root.addWidget(self.banner_frame)
 
         self.tabs = QTabWidget()
         self.updater_tab = UpdaterTab(self.settings)
@@ -67,6 +114,20 @@ class MainWindow(QMainWindow):
         self.utilities_tab.error_message.connect(self.log_drawer.append_error)
 
         self._restore_geometry()
+
+    def _update_banner_pixmap(self):
+        if self._banner_pixmap.isNull():
+            return
+        max_w = max(480, self.width() - 64)
+        scaled = self._banner_pixmap.scaled(
+            max_w, self.banner_label.height() or 78,
+            Qt.KeepAspectRatio, Qt.SmoothTransformation,
+        )
+        self.banner_label.setPixmap(scaled)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_banner_pixmap()
 
     def _on_tab_changed(self, index):
         if index == 3:

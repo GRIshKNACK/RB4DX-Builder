@@ -1,6 +1,6 @@
-![Rock Band 4 Deluxe on PS5 with a concert stage, rhythm highway, and PlayStation 5 console](docs/assets/rb4dx-ps5-banner.png)
+![RB4DX PKGDX — Rock Band 4 Deluxe Package Builder Deluxe](docs/images/banner.png)
 
-# RB4DX Static PKG Builder
+# RB4DX PKGDX — Static PKG Builder
 
 Build a self-contained, firmware-independent **Rock Band 4 Deluxe** PS4/PS5 PKG locally from your own decrypted game dumps — either via the **PySide6 desktop GUI** or the **PowerShell / Python CLI**.
 
@@ -63,19 +63,21 @@ RB4DX-Builder/
 
 ---
 
-## Quickstart (One-Click PowerShell + GUI)
+## Quickstart (One-Click Windows Launchers)
 
-1. **Install dependencies** (creates `.venv`, installs Python + PySide6 GUI dependencies, configures Clang 18 / LLD 18 / .NET 8 in WSL, and builds `PkgTool.Local.dll` from source):
+1. **Double-click `Install.bat`** once — it creates `.venv`, installs Python + PySide6 GUI dependencies, configures Clang 18 / LLD 18 / .NET 8 inside your auto-detected Ubuntu WSL distro, and builds `PkgTool.Local.dll` from source.
+2. **Drop your input files into `inputs/`** (your decrypted FPKG(s), `RB4DX-PS4.zip`, and `inputs/tools/orbis-pub-cmd.exe`).
+3. **Double-click `Launch-GUI.bat`** to open the desktop app cleanly with no lingering console window.
+
+<details>
+<summary>PowerShell equivalent (for terminal / power users)</summary>
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-2. **Launch the desktop GUI**:
-
-```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\launch-gui.ps1
 ```
+
+</details>
 
 ---
 

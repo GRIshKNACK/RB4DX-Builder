@@ -1,6 +1,7 @@
 """Unified GUI build runners: RB4DX CLI delegation, Fast Nightly Repack, and Universal Base+Update Merger."""
 from datetime import datetime, timezone
 from pathlib import Path
+import hashlib
 import importlib.util
 import json
 import os
@@ -18,6 +19,22 @@ from .inspector import can_safely_replace_in_place, classify_game_pkgs
 
 REPACK_CACHE_ROOT = ROOT / '.cache/repack-base'
 COMPILED_EBOOT_CACHE = ROOT / '.cache/compiled-eboot'
+MERGED_HANDOFF_ROOT = ROOT / '.cache/merged-staging'
+
+
+def _stage_merged_pkg_for_builder(merged_pkg, *, staging_root=None):
+    """Ensure a merger-produced PKG is outside .work/ and dist/ before handing off to builder.py."""
+    pkg_path = Path(merged_pkg).resolve()
+    work_root = (ROOT / '.work').resolve()
+    dist_root = (ROOT / 'dist').resolve()
+    if not (pkg_path.is_relative_to(work_root) or pkg_path.is_relative_to(dist_root)):
+        return pkg_path, None
+    base_dir = Path(staging_root) if staging_root is not None else (ROOT / '.cache/merged-staging')
+    handoff_dir = base_dir / f'handoff-{uuid.uuid4().hex[:8]}'
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    staged_pkg = handoff_dir / pkg_path.name
+    shutil.move(str(pkg_path), str(staged_pkg))
+    return staged_pkg, handoff_dir
 
 
 def get_compiled_eboot_cache(plugin_commit=None, cache_root=COMPILED_EBOOT_CACHE):
@@ -298,20 +315,18 @@ def run_fast_nightly_repack(*, pkg_info, deluxe_path, packager_path,
     fix_playgo = _load_core_module('gui_fix_playgo', 'core/static/fix_playgo.py')
     gp4 = work / 'staging/RB4DX-static.gp4'
     env = environment()
+    packager_path = Path(packager_path).resolve()
     _stream_subprocess(
-        [packager_path, 'gp4_proj_create', '--volume_type', 'pkg_ps4_app',
-         '--content_id', profile()['content_id'], '--passcode', '0' * 32,
-         '--storage_type', 'digital50', str(gp4)],
-        cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
+        build_app_gp4_create_command(packager_path, gp4, profile()['content_id']),
+        cwd=packager_path.parent, env=env, log_cb=log_cb, cancel_check=cancel_check,
     )
     stage_root = work / 'staging/stock-update'
-    for f in sorted(p for p in stage_root.rglob('*') if p.is_file()):
-        rel = f.relative_to(stage_root).as_posix()
+    for entry in sorted(stage_root.iterdir()):
         _stream_subprocess(
-            [packager_path, 'gp4_file_add', '--src_path', str(f), '--dst_path', rel, str(gp4)],
-            cwd=work, env=env, cancel_check=cancel_check,
+            build_gp4_file_add_command(packager_path, entry, entry.name, gp4),
+            cwd=packager_path.parent, env=env, cancel_check=cancel_check,
         )
-    playgo = fix_playgo.read_playgo_info(pkg_info.path)
+    playgo = fix_playgo.read_base_playgo(pkg_info.path)
     fix_playgo.patch_gp4(gp4, playgo, package_mode='app')
 
     if step_cb:
@@ -335,7 +350,70 @@ def _require_native_pkgtool(exe=None):
     return binary
 
 
+def _is_valid_rb4_npbind(data):
+    """Return True if data is a valid 532-byte Rock Band 4 NPBIND_DAT with intact SHA-1 footer."""
+    if not data or len(data) != 532 or data[:4] != bytes.fromhex('d294a018'):
+        return False
+    return hashlib.sha1(data[:-20]).digest() == data[-20:] and b'NPWR09056_00' in data
+
+
+def _restore_npbind_if_applicable(pkgtool, pkg_file, npbind_bytes, content_id, work_dir, *,
+                                  env=None, log_cb=None, cancel_check=None):
+    """Restore original RB4 npbind.dat after img_create so downstream RB4DX builds & trophies stay valid."""
+    if content_id != 'UP8802-CUSA02084_00-ROCKBAND4PS40000' or not _is_valid_rb4_npbind(npbind_bytes):
+        return False
+    npbind_file = Path(work_dir) / 'original-npbind.dat'
+    npbind_file.write_bytes(npbind_bytes)
+    if log_cb:
+        log_cb('Restoring original NP/trophy binding (npbind.dat)...')
+    _stream_subprocess(
+        pkgtool_command('pkg_restorenpbind', str(pkg_file), str(npbind_file), exe=pkgtool),
+        cwd=work_dir, env=env, log_cb=log_cb, cancel_check=cancel_check,
+    )
+    return True
+
+
+def build_app_gp4_create_command(packager_path, gp4_path, content_id, *, storage_type='digital50'):
+    """Construct an orbis-pub-cmd.exe gp4_proj_create command for pkg_ps4_app (digital25 is invalid for app)."""
+    resolved_storage = 'digital50' if storage_type in (None, '', 'digital25') else str(storage_type)
+    return [
+        str(packager_path), 'gp4_proj_create',
+        '--volume_type', 'pkg_ps4_app',
+        '--content_id', str(content_id),
+        '--passcode', '0' * 32,
+        '--storage_type', resolved_storage,
+        str(gp4_path),
+    ]
+
+
+def build_gp4_file_add_command(packager_path, src_path, dst_path, gp4_path):
+    """Construct a positional orbis-pub-cmd.exe gp4_file_add command matching Fake PKG Tools 3.87."""
+    return [
+        str(packager_path), 'gp4_file_add',
+        '--force', '--pfs_compression', 'enable',
+        str(src_path), str(dst_path), str(gp4_path),
+    ]
+
+
+def _flatten_uroot(target_dir):
+    """If LibOrbisPkg pkg_extract placed files under <target_dir>/uroot/, move them up to <target_dir>/."""
+    target_dir = Path(target_dir)
+    uroot = target_dir / 'uroot'
+    if not uroot.is_dir():
+        return
+    for item in list(uroot.iterdir()):
+        dst = target_dir / item.name
+        if dst.exists():
+            if dst.is_dir():
+                shutil.rmtree(dst)
+            else:
+                dst.unlink()
+        shutil.move(str(item), str(dst))
+    shutil.rmtree(uroot, ignore_errors=True)
+
+
 def run_universal_merge(*, base_pkg, update_pkg, packager_path,
+                        output_root=None,
                         log_cb=None, step_cb=None, cancel_check=None):
     """Merge ANY valid PS4 Base (gd) + Update (gp) fPKG pair into a standalone pkg_ps4_app."""
     def log(msg):
@@ -370,9 +448,10 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
         step_cb(1, 6, f'Extracting Base PKG ({base_pkg.path.name})...')
     log(f'1/6 · Extracting Base ({base_pkg.path.name})...')
     _stream_subprocess(
-        pkgtool_command('pkg_extract', str(base_pkg.path), str(stage), exe=pkgtool),
+        pkgtool_command('pkg_extract', '--passcode', '0' * 32, str(base_pkg.path), str(stage), exe=pkgtool),
         cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
     )
+    _flatten_uroot(stage)
 
     keystone_backup = None
     ks_path = stage / 'sce_sys/keystone'
@@ -383,9 +462,10 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
         step_cb(2, 6, f'Extracting & overlaying Update PKG ({update_pkg.path.name})...')
     log(f'2/6 · Extracting Update ({update_pkg.path.name}) and overlaying files...')
     _stream_subprocess(
-        pkgtool_command('pkg_extract', str(update_pkg.path), str(upd_tmp), exe=pkgtool),
+        pkgtool_command('pkg_extract', '--passcode', '0' * 32, str(update_pkg.path), str(upd_tmp), exe=pkgtool),
         cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
     )
+    _flatten_uroot(upd_tmp)
     for src_file in upd_tmp.rglob('*'):
         if not src_file.is_file():
             continue
@@ -394,6 +474,16 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
         dst_file.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src_file), str(dst_file))
     shutil.rmtree(upd_tmp, ignore_errors=True)
+
+    # Extract Sc0 metadata (param.sfo, icon0.png, trophy, etc.) from Update PKG when not present in inner PFS
+    metadata_dir = stage / 'sce_sys'
+    metadata_dir.mkdir(parents=True, exist_ok=True)
+    if not (metadata_dir / 'param.sfo').is_file():
+        _stream_subprocess(
+            [packager_path, 'img_extract', '--passcode', '0' * 32,
+             str(update_pkg.path) + ':Sc0', str(metadata_dir)],
+            cwd=packager_path.parent, env=env, log_cb=log_cb, cancel_check=cancel_check,
+        )
 
     # Restore Base keystone if Update omitted or altered it
     if keystone_backup is not None and not ks_path.is_file():
@@ -409,29 +499,27 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
         step_cb(3, 6, 'Pruning disallowed sce_sys entries and building GP4...')
     log('3/6 · Pruning disallowed sce_sys entries and generating pkg_ps4_app GP4...')
     stage_mod.prune_disallowed_sce_sys(stage, archive_meta, package_mode='app')
+    npbind_backup = None
     for extra in ('npbind.dat', 'about/right.sprx'):
         p = stage / 'sce_sys' / extra
         if p.is_file():
+            if extra == 'npbind.dat':
+                npbind_backup = p.read_bytes()
             p.unlink()
 
-    total_bytes = sum(f.stat().st_size for f in stage.rglob('*') if f.is_file())
-    storage_type = 'digital50' if total_bytes > 20 * (1024 ** 3) else 'digital25'
     gp4 = work / f'{tid}-merged.gp4'
     _stream_subprocess(
-        [packager_path, 'gp4_proj_create', '--volume_type', 'pkg_ps4_app',
-         '--content_id', cid, '--passcode', '0' * 32,
-         '--storage_type', storage_type, str(gp4)],
-        cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
+        build_app_gp4_create_command(packager_path, gp4, cid),
+        cwd=packager_path.parent, env=env, log_cb=log_cb, cancel_check=cancel_check,
     )
-    for f in sorted(p for p in stage.rglob('*') if p.is_file()):
-        rel = f.relative_to(stage).as_posix()
+    for entry in sorted(stage.iterdir()):
         _stream_subprocess(
-            [packager_path, 'gp4_file_add', '--src_path', str(f), '--dst_path', rel, str(gp4)],
-            cwd=work, env=env, cancel_check=cancel_check,
+            build_gp4_file_add_command(packager_path, entry, entry.name, gp4),
+            cwd=packager_path.parent, env=env, cancel_check=cancel_check,
         )
-    playgo = fix_playgo.read_playgo_info(update_pkg.path)
+    playgo = fix_playgo.read_base_playgo(update_pkg.path)
     if playgo.get('chunk_count', 1) <= 1:
-        playgo = fix_playgo.read_playgo_info(base_pkg.path)
+        playgo = fix_playgo.read_base_playgo(base_pkg.path)
     fix_playgo.patch_gp4(gp4, playgo, package_mode='app')
 
     if step_cb:
@@ -440,12 +528,16 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
     _stream_subprocess(
         [packager_path, 'img_create', '--no_progress_bar', '--tmp_path', str(pkg_tmp),
          '--oformat', 'pkg', str(gp4), str(out_dir)],
-        cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
+        cwd=packager_path.parent, env=env, log_cb=log_cb, cancel_check=cancel_check,
     )
     built = list(out_dir.glob('*.pkg'))
     if len(built) != 1:
         raise RuntimeError(f'Expected 1 merged PKG, found {len(built)}.')
     pkg_file = built[0]
+    npbind_restored = _restore_npbind_if_applicable(
+        pkgtool, pkg_file, npbind_backup, cid, work,
+        env=env, log_cb=log_cb, cancel_check=cancel_check,
+    )
 
     if step_cb:
         step_cb(5, 6, 'Verifying PKG integrity...')
@@ -453,12 +545,13 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
     _stream_subprocess(
         [packager_path, 'img_verify', '--passcode', '0' * 32,
          '--format_check', 'off', '--integrity_check', 'on', str(pkg_file)],
-        cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
+        cwd=packager_path.parent, env=env, log_cb=log_cb, cancel_check=cancel_check,
     )
 
     if step_cb:
-        step_cb(6, 6, 'Publishing verified merged PKG to dist/...')
-    dest = ROOT / 'dist' / f'merged-{tid}-{identity}'
+        step_cb(6, 6, 'Publishing verified merged PKG...')
+    out_base = Path(output_root) if output_root is not None else (ROOT / 'dist')
+    dest = out_base / f'merged-{tid}-{identity}'
     dest.mkdir(parents=True, exist_ok=True)
     final_pkg = dest / pkg_file.name
     shutil.move(str(pkg_file), str(final_pkg))
@@ -476,6 +569,7 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
         'size': final_pkg.stat().st_size,
         'sha256': digest,
         'keystone_preserved': keystone_backup is not None,
+        'npbind_preserved': npbind_restored,
     })
     shutil.rmtree(work, ignore_errors=True)
     log(f'6/6 · Done! Merged standalone PKG published to: {dest}')
@@ -522,8 +616,9 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path,
             return repacked
 
     # If user dropped Base (gd) + Update (gp) in RB4DX Standalone mode, merge them first into a temp standalone PKG
-    # and then feed it into the verified RB4DX standalone CLI pipeline!
+    # outside dist/.work (under .cache/merged-staging/) and feed it into the verified RB4DX standalone CLI pipeline!
     temp_merged_dir = None
+    staged_handoff_dir = None
     try:
         if mode == 'rb4dx_standalone' and pair.kind == 'base_and_update':
             if log_cb:
@@ -532,11 +627,13 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path,
                 base_pkg=pair.base_pkg,
                 update_pkg=pair.update_pkg,
                 packager_path=packager_path,
+                output_root=ROOT / '.cache/merged-staging',
                 log_cb=log_cb,
                 step_cb=step_cb,
                 cancel_check=cancel_check,
             )
             merged_pkg = next(temp_merged_dir.glob('*.pkg'))
+            merged_pkg, staged_handoff_dir = _stage_merged_pkg_for_builder(merged_pkg)
             from .inspector import inspect_pkg_file
             pair = classify_game_pkgs([inspect_pkg_file(merged_pkg)])
 
@@ -591,6 +688,8 @@ def run_builder_task(*, mode, pkgs, deluxe_path, packager_path,
                 })
         return dest or (ROOT / 'dist')
     finally:
+        if staged_handoff_dir and staged_handoff_dir.is_dir():
+            shutil.rmtree(staged_handoff_dir, ignore_errors=True)
         if temp_merged_dir and temp_merged_dir.is_dir():
             shutil.rmtree(temp_merged_dir, ignore_errors=True)
 
@@ -643,9 +742,10 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
             step_cb(2, 6, 'Extracting existing RB4DX PKG (keeping patched eboot.bin)...')
         log(f'2/6 · Extracting {pkg_info.path.name} (skipping eboot.bin recompile)...')
         _stream_subprocess(
-            pkgtool_command('pkg_extract', str(pkg_info.path), str(stage), exe=pkgtool),
+            pkgtool_command('pkg_extract', '--passcode', '0' * 32, str(pkg_info.path), str(stage), exe=pkgtool),
             cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
         )
+        _flatten_uroot(stage)
 
         if step_cb:
             step_cb(3, 6, 'Replacing old RB4DX/ assets and preparing GP4...')
@@ -653,6 +753,15 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
         if old_rb4dx.exists():
             shutil.rmtree(old_rb4dx)
         shutil.copytree(assets_dir, old_rb4dx)
+
+        metadata_dir = stage / 'sce_sys'
+        metadata_dir.mkdir(parents=True, exist_ok=True)
+        if not (metadata_dir / 'param.sfo').is_file():
+            _stream_subprocess(
+                [packager_path, 'img_extract', '--passcode', '0' * 32,
+                 str(pkg_info.path) + ':Sc0', str(metadata_dir)],
+                cwd=packager_path.parent, env=env, log_cb=log_cb, cancel_check=cancel_check,
+            )
 
         stage_mod.prune_disallowed_sce_sys(stage, archive_meta, package_mode='app')
         npbind_backup = None
@@ -666,18 +775,15 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
         gp4 = work / 'RB4DX-repack.gp4'
         cid = pkg_info.content_id or profile()['content_id']
         _stream_subprocess(
-            [packager_path, 'gp4_proj_create', '--volume_type', 'pkg_ps4_app',
-             '--content_id', cid, '--passcode', '0' * 32,
-             '--storage_type', 'digital50', str(gp4)],
-            cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
+            build_app_gp4_create_command(packager_path, gp4, cid),
+            cwd=packager_path.parent, env=env, log_cb=log_cb, cancel_check=cancel_check,
         )
-        for f in sorted(p for p in stage.rglob('*') if p.is_file()):
-            rel = f.relative_to(stage).as_posix()
+        for entry in sorted(stage.iterdir()):
             _stream_subprocess(
-                [packager_path, 'gp4_file_add', '--src_path', str(f), '--dst_path', rel, str(gp4)],
-                cwd=work, env=env, cancel_check=cancel_check,
+                build_gp4_file_add_command(packager_path, entry, entry.name, gp4),
+                cwd=packager_path.parent, env=env, cancel_check=cancel_check,
             )
-        playgo = fix_playgo.read_playgo_info(pkg_info.path)
+        playgo = fix_playgo.read_base_playgo(pkg_info.path)
         fix_playgo.patch_gp4(gp4, playgo, package_mode='app')
 
         if step_cb:
@@ -686,12 +792,16 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
         _stream_subprocess(
             [packager_path, 'img_create', '--no_progress_bar', '--tmp_path', str(pkg_tmp),
              '--oformat', 'pkg', str(gp4), str(out_dir)],
-            cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
+            cwd=packager_path.parent, env=env, log_cb=log_cb, cancel_check=cancel_check,
         )
         built = list(out_dir.glob('*.pkg'))
         if len(built) != 1:
             raise RuntimeError(f'Expected 1 output PKG, found {len(built)}.')
         pkg_file = built[0]
+        _restore_npbind_if_applicable(
+            pkgtool, pkg_file, npbind_backup, cid, work,
+            env=env, log_cb=log_cb, cancel_check=cancel_check,
+        )
 
         if step_cb:
             step_cb(5, 6, 'Verifying updated RB4DX PKG integrity...')
@@ -699,7 +809,7 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
         _stream_subprocess(
             [packager_path, 'img_verify', '--passcode', '0' * 32,
              '--format_check', 'off', '--integrity_check', 'on', str(pkg_file)],
-            cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
+            cwd=packager_path.parent, env=env, log_cb=log_cb, cancel_check=cancel_check,
         )
 
         if step_cb:

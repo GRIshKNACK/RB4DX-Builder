@@ -26,7 +26,7 @@
   },
   "packager_sha256": "9d136a27a0739555329e46b61208b7105d4c5aea5644cbf8052bfed4250d0e1b",
   "local_overlay_text_sha256": {
-    "PkgTool/Program.cs": "4979cb39881297a396a4dbac6353efd4ff7fbaacd39f5506c8e4888d4737b0c4",
+    "PkgTool/Program.cs": "e4c958e30f1b053c401474c4d85e99e36dc1eb5d45df5cb0b40f5547a358aa7c",
     "LibOrbisPkg/PFS/PFSCReader.cs": "da7b90783402bdcb9cad0ec3f3451fc92e8d01f2065baf02c93d5129c8a926f4"
   },
   "deluxe": {

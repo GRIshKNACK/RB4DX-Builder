@@ -18,7 +18,7 @@ index 12c6c1b..69b7be0 100644
        }
      }
 diff --git a/PkgTool/Program.cs b/PkgTool/Program.cs
-index 7068d7c..99ccd53 100644
+index 7068d7c..7ce715a 100644
 --- a/PkgTool/Program.cs
 +++ b/PkgTool/Program.cs
 @@ -22,6 +22,254 @@ namespace PkgTool
@@ -276,3 +276,35 @@ index 7068d7c..99ccd53 100644
        Verb.Create(
          "pfs_buildinner",
          "Builds an inner PFS image from the given GP4 project.",
+@@ -559,10 +807,27 @@ namespace PkgTool
+ 
+     private static byte[] EkPfsFromPasscode(Pkg pkg, string passcode)
+     {
+-      if (passcode == null || passcode == "" || passcode == "fake")
+-        return pkg.GetEkpfs();
+-      else
+-        return Crypto.ComputeKeys(pkg.Header.content_id, passcode, 1);
++      if (passcode != null && passcode != "" && passcode != "fake")
++      {
++        var explicitKey = Crypto.ComputeKeys(pkg.Header.content_id, passcode, 1);
++        if (pkg.CheckEkpfs(explicitKey))
++          return explicitKey;
++        var fakeFallback = pkg.GetEkpfs();
++        if (fakeFallback != null && pkg.CheckEkpfs(fakeFallback))
++          return fakeFallback;
++        Console.WriteLine("Content ID: {0}; fake key valid: {1}; zero passcode valid: {2}",
++          pkg.Header.content_id, fakeFallback != null && pkg.CheckEkpfs(fakeFallback),
++          pkg.CheckPasscode(new string('0', 32)));
++        return explicitKey;
++      }
++      var key = pkg.GetEkpfs();
++      if (key != null && pkg.CheckEkpfs(key))
++        return key;
++      if (pkg.CheckPasscode(new string('0', 32)))
++        return Crypto.ComputeKeys(pkg.Header.content_id, new string('0', 32), 1);
++      Console.WriteLine("Content ID: {0}; fake key valid: {1}; zero passcode valid: {2}",
++        pkg.Header.content_id, false, false);
++      return key;
+     }
+   }
+ 

@@ -249,8 +249,22 @@ def classify_game_pkgs(pkgs):
     return PairClassification(kind='invalid', error='Provide either 1 merged PKG or 1 Base + 1 Update PKG pair.')
 
 
+def resolve_profile_for_pkgs(pkgs, fallback='us-02.21'):
+    """Auto-select a matching supported RB4DX profile from loaded PKGs' Title IDs."""
+    for pkg in (pkgs or []):
+        if pkg is None or pkg.error or not pkg.title_id:
+            continue
+        tid = pkg.title_id.strip().upper()
+        for key, prof in PROFILES.items():
+            if prof.get('supported') and prof.get('title_id', '').upper() == tid:
+                return key
+    return fallback if fallback in PROFILES else 'us-02.21'
+
+
 def evaluate_compatibility(mode, pkgs, profile_id='us-02.21'):
     """Return UI compatibility badge state for the chosen build mode, profile, and dropped PKGs."""
+    if profile_id is None or profile_id == 'auto':
+        profile_id = resolve_profile_for_pkgs(pkgs)
     pair = classify_game_pkgs(pkgs)
     if pair.kind == 'empty':
         return CompatibilityResult('idle', 'Awaiting Game PKG(s)', 'Drop a merged PKG or a Base + Update PKG pair to inspect.')

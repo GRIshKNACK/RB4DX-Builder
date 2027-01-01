@@ -18,7 +18,8 @@ from rb4builder.gui.inspector import (
 )
 from rb4builder.gui.settings import DEFAULTS, load_settings, save_settings
 from rb4builder.gui.universal import (
-    atomic_replace_pkg_after_verify, build_cli_command, get_compiled_eboot_cache,
+    atomic_replace_pkg_after_verify, build_app_gp4_create_command,
+    build_cli_command, build_gp4_file_add_command, get_compiled_eboot_cache,
     run_rb4dx_updater_task, save_compiled_eboot_cache,
 )
 from rb4builder.gui.updater import (
@@ -689,6 +690,419 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         finally:
             win.close()
             app.processEvents()
+
+    def test_game_merger_tab_cusa02084_toggle_rb4dx_and_blocks_unsupported_title_id(self):
+        import os
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from rb4builder.gui.main_window import MainWindow
+
+        cid_us = 'UP8802-CUSA02084_00-ROCKBAND4PS40000'
+        base_pkg = _write_fake_pkg(
+            self.tmp / 'Rock.Band.4_CUSA02084_v1.00_[2.50].pkg', cid_us,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'},
+        )
+        upd_pkg = _write_fake_pkg(
+            self.tmp / 'Rock.Band.4_CUSA02084_v2.21_[5.05].pkg', cid_us,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+        )
+        other_base = _write_fake_pkg(
+            self.tmp / 'Other_CUSA99999_v1.00.pkg', 'UP0001-CUSA99999_00-OTHERGAME0000000',
+            {'TITLE_ID': 'CUSA99999', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'},
+        )
+        other_upd = _write_fake_pkg(
+            self.tmp / 'Other_CUSA99999_v1.05.pkg', 'UP0001-CUSA99999_00-OTHERGAME0000000',
+            {'TITLE_ID': 'CUSA99999', 'CATEGORY': 'gp', 'APP_VER': '01.05', 'VERSION': '01.00'},
+        )
+        dx_zip = self.tmp / 'RB4DX-PS4.zip'
+        dx_zip.write_bytes(b'PK\x05\x06' + b'\x00' * 18)
+
+        # Reproduce stale saved EU profile_id in settings while loading US CUSA02084 pair on Tab 2
+        cfg_path = self.tmp / 'merger-settings.json'
+        save_settings({'profile_id': 'eu-02.21', 'apply_rb4dx_on_merge': False}, path=cfg_path)
+
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow(settings_path=cfg_path)
+        try:
+            tab = win.merger_tab
+            tab._set_deluxe(dx_zip)
+            tab._handle_drop([base_pkg, upd_pkg], 'base')
+
+            # Unchecked "Also apply RB4DX" -> Universal Merge Ready & enabled
+            self.assertFalse(tab.apply_rb4dx_cb.isChecked())
+            self.assertIn('Universal Merge Ready', tab.compat_badge.text())
+            self.assertIn('CUSA02084', tab.compat_badge.text())
+            self.assertTrue(tab.merge_btn.isEnabled())
+
+            # Checked "Also apply RB4DX" -> Verified RB4DX Profile (NOT Unsupported Title ID) & enabled
+            tab.apply_rb4dx_cb.setChecked(True)
+            self.assertNotIn('Unsupported Title ID', tab.compat_badge.text())
+            self.assertIn('Verified RB4DX Profile', tab.compat_badge.text())
+            self.assertIn('CUSA02084', tab.compat_badge.text())
+            self.assertTrue(tab.merge_btn.isEnabled())
+
+            # Toggle off again -> back to Universal Merge Ready & enabled
+            tab.apply_rb4dx_cb.setChecked(False)
+            self.assertIn('Universal Merge Ready', tab.compat_badge.text())
+            self.assertTrue(tab.merge_btn.isEnabled())
+
+            # Genuinely unsupported Title ID -> enabled in Universal Merge, blocked when RB4DX checked
+            tab._clear_base()
+            tab._clear_update()
+            tab._handle_drop([other_base, other_upd], 'base')
+            self.assertIn('Universal Merge Ready', tab.compat_badge.text())
+            self.assertTrue(tab.merge_btn.isEnabled())
+
+            tab.apply_rb4dx_cb.setChecked(True)
+            self.assertIn('Unsupported Title ID (CUSA99999)', tab.compat_badge.text())
+            self.assertFalse(tab.merge_btn.isEnabled())
+        finally:
+            win.close()
+            app.processEvents()
+
+    def test_pkg_ps4_app_gp4_storage_type_is_digital50_and_file_add_is_positional(self):
+        from unittest.mock import patch
+        from rb4builder.gui import universal as universal_mod
+
+        packager = self.tmp / 'tools/orbis-pub-cmd.exe'
+        packager.parent.mkdir(parents=True)
+        packager.write_bytes(b'MZ')
+        gp4 = self.tmp / 'merged.gp4'
+        cid = 'UP8802-CUSA02084_00-ROCKBAND4PS40000'
+
+        # Default and even explicit 'digital25' map to 'digital50' for pkg_ps4_app
+        cmd_default = build_app_gp4_create_command(packager, gp4, cid)
+        self.assertEqual(cmd_default[cmd_default.index('--volume_type') + 1], 'pkg_ps4_app')
+        self.assertEqual(cmd_default[cmd_default.index('--storage_type') + 1], 'digital50')
+        self.assertNotIn('digital25', cmd_default)
+
+        cmd_mapped = build_app_gp4_create_command(packager, gp4, cid, storage_type='digital25')
+        self.assertEqual(cmd_mapped[cmd_mapped.index('--storage_type') + 1], 'digital50')
+        self.assertNotIn('digital25', cmd_mapped)
+
+        # Positional gp4_file_add command (no invalid --src_path / --dst_path flags)
+        add_cmd = build_gp4_file_add_command(packager, self.tmp / 'stage/eboot.bin', 'eboot.bin', gp4)
+        self.assertEqual(add_cmd[:5], [str(packager), 'gp4_file_add', '--force', '--pfs_compression', 'enable'])
+        self.assertNotIn('--src_path', add_cmd)
+        self.assertNotIn('--dst_path', add_cmd)
+
+        # Verify run_universal_merge step 3/6 uses REAL stage_package.py + REAL fix_playgo.py,
+        # emits --storage_type digital50, adds files positionally, reads PlayGo from PKG, and patches GP4
+        import xml.etree.ElementTree as ET
+        fake_pkgtool = self.tmp / 'PkgTool.Local.exe'
+        fake_pkgtool.write_bytes(b'MZ')
+
+        def _write_pkg_with_playgo(path, content_id, sfo_fields, chunk_count):
+            sfo = _make_sfo({'CONTENT_ID': content_id, **sfo_fields})
+            manifest_xml = (
+                f'<?xml version="1.0" encoding="utf-8"?>'
+                f'<psproject><volume><chunk_info chunk_count="{chunk_count}">'
+                f'<scenarios><scenario initial_chunk_count="2">0-{chunk_count - 1}</scenario></scenarios>'
+                f'</chunk_info></volume></psproject>'
+            ).encode('utf-8')
+            table_off = 0x100
+            sfo_off = 0x200
+            xml_off = sfo_off + ((len(sfo) + 0xF) & ~0xF)
+            buf = bytearray(max(xml_off + len(manifest_xml), 0x440))
+            buf[0:4] = b'\x7fCNT'
+            struct.pack_into('>I', buf, 0x10, 2)
+            struct.pack_into('>I', buf, 0x18, table_off)
+            cid_bytes = content_id.encode('ascii')[:36]
+            buf[0x40:0x40 + len(cid_bytes)] = cid_bytes
+            struct.pack_into('>IIIIII', buf, table_off, 0x1000, 0, 0, 0, sfo_off, len(sfo))
+            struct.pack_into('>IIIIII', buf, table_off + 32, 0x1003, 0, 0, 0, xml_off, len(manifest_xml))
+            buf[sfo_off:sfo_off + len(sfo)] = sfo
+            buf[xml_off:xml_off + len(manifest_xml)] = manifest_xml
+            Path(path).write_bytes(buf)
+            return Path(path)
+
+        base_pkg = inspect_pkg_file(_write_pkg_with_playgo(
+            self.tmp / 'base.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'},
+            chunk_count=5,
+        ))
+        upd_pkg = inspect_pkg_file(_write_pkg_with_playgo(
+            self.tmp / 'update.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+            chunk_count=12,
+        ))
+
+        seen_cmds = []
+        created_gp4 = []
+
+        def fake_stream(args, **kwargs):
+            cmd = [str(a) for a in args]
+            seen_cmds.append(cmd)
+            if len(cmd) > 1 and cmd[1] == 'pkg_extract':
+                out_dir = Path(cmd[-1])
+                (out_dir / 'uroot/sce_sys').mkdir(parents=True, exist_ok=True)
+                (out_dir / 'uroot/eboot.bin').write_bytes(b'EBOOT')
+                (out_dir / 'uroot/sce_sys/param.sfo').write_bytes(_make_sfo({
+                    'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00',
+                }))
+            elif len(cmd) > 1 and cmd[1] == 'gp4_proj_create':
+                gp4_file = Path(cmd[-1])
+                gp4_file.write_text(
+                    '<?xml version="1.0" encoding="utf-8"?>\n'
+                    '<psproject fmt="gp4" version="1000"><volume><chunk_info chunk_count="1">'
+                    '<chunks><chunk id="0" layer_no="0" label="Chunk #0"/></chunks>'
+                    '<scenarios><scenario initial_chunk_count="1">0</scenario></scenarios>'
+                    '</chunk_info></volume><files img_no="0">'
+                    '<file targ_path="eboot.bin" orig_path="eboot.bin"/>'
+                    '<file targ_path="sce_sys/changeinfo/changeinfo.xml" orig_path="changeinfo.xml"/>'
+                    '</files><rootdir><dir targ_name="sce_sys"><dir targ_name="changeinfo"/></dir></rootdir></psproject>\n',
+                    encoding='utf-8',
+                )
+                created_gp4.append(gp4_file)
+            elif len(cmd) > 1 and cmd[1] == 'img_create':
+                raise RuntimeError('stop-after-step3-playgo')
+            return ''
+
+        # Use real core/static/stage_package.py and core/static/fix_playgo.py (only ROOT overridden for workdir)
+        repo_root = Path(__file__).resolve().parents[1]
+
+        def _load_real_from_repo(name, rel_path):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(name, repo_root / rel_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        with patch.object(universal_mod, 'PKGTOOL_EXE', fake_pkgtool), \
+             patch.object(universal_mod, 'ROOT', self.tmp), \
+             patch.object(universal_mod, '_load_core_module', side_effect=_load_real_from_repo), \
+             patch.object(universal_mod, '_stream_subprocess', side_effect=fake_stream):
+            with self.assertRaisesRegex(RuntimeError, 'stop-after-step3-playgo'):
+                universal_mod.run_universal_merge(
+                    base_pkg=base_pkg,
+                    update_pkg=upd_pkg,
+                    packager_path=packager,
+                )
+
+        gp4_cmds = [c for c in seen_cmds if len(c) > 1 and c[1] == 'gp4_proj_create']
+        self.assertEqual(len(gp4_cmds), 1)
+        self.assertEqual(gp4_cmds[0][gp4_cmds[0].index('--volume_type') + 1], 'pkg_ps4_app')
+        self.assertEqual(gp4_cmds[0][gp4_cmds[0].index('--storage_type') + 1], 'digital50')
+        self.assertNotIn('digital25', gp4_cmds[0])
+
+        # Confirm real fix_playgo.read_base_playgo + patch_gp4 patched the GP4 to 12 chunks (from update_pkg)
+        self.assertEqual(len(created_gp4), 1)
+        patched_xml = ET.parse(created_gp4[0]).getroot()
+        chunk_info = patched_xml.find('volume/chunk_info')
+        self.assertEqual(chunk_info.attrib['chunk_count'], '12')
+        scenario = chunk_info.find('scenarios/scenario')
+        self.assertEqual(scenario.text, '0-11')
+        self.assertEqual(scenario.attrib['initial_chunk_count'], '2')
+        targets = [el.attrib['targ_path'] for el in patched_xml.findall('files/file')]
+        self.assertNotIn('sce_sys/changeinfo/changeinfo.xml', targets)
+
+    def test_post_merge_rb4dx_handoff_stages_dist_merged_pkg_outside_dist_and_passes_resolve_inputs(self):
+        from unittest.mock import patch
+        from rb4builder import inputs as inputs_mod
+        from rb4builder.gui import universal as universal_mod
+
+        cid = 'UP8802-CUSA02084_00-ROCKBAND4PS40000'
+        (self.tmp / 'inputs').mkdir(parents=True, exist_ok=True)
+        base_pkg = inspect_pkg_file(_write_fake_pkg(
+            self.tmp / 'inputs/base.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'},
+        ))
+        upd_pkg = inspect_pkg_file(_write_fake_pkg(
+            self.tmp / 'inputs/update.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+        ))
+        dx_dir = self.tmp / 'inputs/RB4DX'
+        (dx_dir / 'ps4/config').mkdir(parents=True)
+        (dx_dir / 'ps4/dx').mkdir(parents=True)
+        (dx_dir / 'ps4/config/rb_config.dta_dta_ps4').write_bytes(b'cfg')
+        (dx_dir / 'ps4/dx/menu.dta_dta_ps4').write_bytes(b'menu')
+        packager = self.tmp / 'inputs/tools/orbis-pub-cmd.exe'
+        packager.parent.mkdir(parents=True)
+        packager.write_bytes(b'MZ')
+
+        # Simulate a step 6/6 merged artifact located inside dist/merged-CUSA02084-...
+        dist_merged_dir = self.tmp / 'dist/merged-CUSA02084-20261231T000000Z-abc123'
+        dist_merged_dir.mkdir(parents=True)
+        dist_merged_pkg = _write_fake_pkg(
+            dist_merged_dir / 'UP8802-CUSA02084_00-ROCKBAND4PS40000-A0100-V0221.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '02.21'},
+        )
+
+        # Confirm user-input guard in resolve_inputs() still rejects raw dist/ paths directly
+        with patch.object(inputs_mod, 'ROOT', self.tmp):
+            with self.assertRaisesRegex(ValueError, r'Inputs cannot be inside \.work or dist'):
+                inputs_mod.resolve_inputs(
+                    update=str(dist_merged_pkg), deluxe=str(dx_dir),
+                    packager=str(packager), standalone_app=True,
+                )
+
+        captured_cmds = []
+        observed_update_paths = []
+
+        def fake_stream(args, **kwargs):
+            cmd = [str(a) for a in args]
+            captured_cmds.append(cmd)
+            upd_arg = Path(cmd[cmd.index('--update') + 1])
+            observed_update_paths.append(upd_arg)
+            # Inside the builder.py handoff, resolve_inputs() MUST accept the staged merged PKG
+            with patch.object(inputs_mod, 'ROOT', self.tmp):
+                resolved = inputs_mod.resolve_inputs(
+                    update=str(upd_arg),
+                    deluxe=cmd[cmd.index('--deluxe') + 1],
+                    packager=cmd[cmd.index('--packager') + 1],
+                    standalone_app='--standalone-app' in cmd,
+                )
+            self.assertEqual(resolved['update_pkg'], upd_arg.resolve())
+            return f'Done. PKG and report: {self.tmp / "dist/final-rb4dx"}\n'
+
+        with patch.object(universal_mod, 'ROOT', self.tmp), \
+             patch.object(universal_mod, 'run_universal_merge', return_value=dist_merged_dir) as mock_merge, \
+             patch.object(universal_mod, '_stream_subprocess', side_effect=fake_stream):
+            dest = universal_mod.run_builder_task(
+                mode='rb4dx_standalone',
+                pkgs=[base_pkg, upd_pkg],
+                deluxe_path=dx_dir,
+                packager_path=packager,
+                standalone_app=True,
+            )
+
+        # run_universal_merge was requested to output outside dist/ (.cache/merged-staging)
+        self.assertEqual(mock_merge.call_args.kwargs['output_root'], self.tmp / '.cache/merged-staging')
+        # Even when a dist/merged-* dir was returned, handoff staged it outside dist/.work before calling builder.py
+        self.assertEqual(len(observed_update_paths), 1)
+        staged_arg = observed_update_paths[0]
+        self.assertFalse(staged_arg.is_relative_to((self.tmp / 'dist').resolve()))
+        self.assertFalse(staged_arg.is_relative_to((self.tmp / '.work').resolve()))
+        self.assertTrue(staged_arg.is_relative_to((self.tmp / '.cache/merged-staging').resolve()))
+        self.assertEqual(dest, self.tmp / 'dist/final-rb4dx')
+        # Temporary handoff folder and temp merged dir are cleaned up after handoff
+        self.assertFalse(staged_arg.parent.exists())
+        self.assertFalse(dist_merged_dir.exists())
+
+    def test_universal_merge_restores_rb4_npbind_and_restore_npbind_diagnostics_and_no_window_flags(self):
+        import hashlib
+        import importlib.util
+        import json
+        from unittest.mock import patch
+        from rb4builder.gui import universal as universal_mod
+
+        repo_root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location('test_restore_npbind_mod', repo_root / 'core/static/restore_npbind.py')
+        restore_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(restore_mod)
+
+        # Build a valid 532-byte RB4 NPBIND_DAT (magic d294a018 + NPWR09056_00 + SHA-1 footer)
+        body = bytearray(512)
+        body[0:4] = bytes.fromhex('d294a018')
+        body[0x80:0x80 + 12] = b'NPWR09056_00'
+        valid_npbind = bytes(body) + hashlib.sha1(body).digest()
+        self.assertEqual(len(valid_npbind), 532)
+        self.assertEqual(restore_mod.validate_npbind_bytes(valid_npbind, source_label='update.pkg'), valid_npbind)
+
+        # Clear diagnostic errors for all-zero, wrong-length, bad-SHA1, and missing-NPWR bindings
+        with self.assertRaisesRegex(RuntimeError, r'empty/all-zero.*0xd294a018'):
+            restore_mod.validate_npbind_bytes(b'\x00' * 532, source_label='merged.pkg')
+        with self.assertRaisesRegex(RuntimeError, r'expected 532 bytes'):
+            restore_mod.validate_npbind_bytes(b'short', source_label='bad.pkg')
+        bad_sha = bytes(body) + (b'\xff' * 20)
+        with self.assertRaisesRegex(RuntimeError, r'SHA-1 footer'):
+            restore_mod.validate_npbind_bytes(bad_sha, source_label='corrupt.pkg')
+        no_id_body = bytearray(512)
+        no_id_body[0:4] = bytes.fromhex('d294a018')
+        no_id = bytes(no_id_body) + hashlib.sha1(no_id_body).digest()
+        with self.assertRaisesRegex(RuntimeError, r'NPWR09056_00'):
+            restore_mod.validate_npbind_bytes(no_id, source_label='other.pkg')
+
+        # Verify run_universal_merge restores npbind.dat via pkg_restorenpbind after img_create & before img_verify
+        cid = 'UP8802-CUSA02084_00-ROCKBAND4PS40000'
+        packager = self.tmp / 'tools/orbis-pub-cmd.exe'
+        packager.parent.mkdir(parents=True, exist_ok=True)
+        packager.write_bytes(b'MZ')
+        fake_pkgtool = self.tmp / 'PkgTool.Local.exe'
+        fake_pkgtool.write_bytes(b'MZ')
+        base_pkg = inspect_pkg_file(_write_fake_pkg(
+            self.tmp / 'base.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'},
+        ))
+        upd_pkg = inspect_pkg_file(_write_fake_pkg(
+            self.tmp / 'update.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+        ))
+
+        def _load_real(name, rel_path):
+            sp = importlib.util.spec_from_file_location(name, repo_root / rel_path)
+            m = importlib.util.module_from_spec(sp)
+            sp.loader.exec_module(m)
+            return m
+
+        verbs_in_order = []
+        restore_cmds = []
+
+        def fake_stream(args, **kwargs):
+            cmd = [str(a) for a in args]
+            verb = cmd[1] if len(cmd) > 1 else ''
+            verbs_in_order.append(verb)
+            if verb == 'pkg_extract':
+                out_dir = Path(cmd[-1])
+                (out_dir / 'uroot/sce_sys').mkdir(parents=True, exist_ok=True)
+                (out_dir / 'uroot/eboot.bin').write_bytes(b'EBOOT')
+            elif verb == 'img_extract':
+                meta_dir = Path(cmd[-1])
+                meta_dir.mkdir(parents=True, exist_ok=True)
+                (meta_dir / 'param.sfo').write_bytes(_make_sfo({
+                    'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00',
+                }))
+                (meta_dir / 'npbind.dat').write_bytes(valid_npbind)
+            elif verb == 'gp4_proj_create':
+                Path(cmd[-1]).write_text(
+                    '<?xml version="1.0" encoding="utf-8"?>'
+                    '<psproject><volume><chunk_info chunk_count="1">'
+                    '<chunks><chunk id="0" layer_no="0" label="Chunk #0"/></chunks>'
+                    '<scenarios><scenario initial_chunk_count="1">0</scenario></scenarios>'
+                    '</chunk_info></volume><files img_no="0"/><rootdir/></psproject>',
+                    encoding='utf-8',
+                )
+            elif verb == 'img_create':
+                out_dir = Path(cmd[-1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / f'{cid}-A0100-V0221.pkg').write_bytes(b'\x7fCNT' + b'\x00' * 128)
+            elif verb == 'pkg_restorenpbind':
+                restore_cmds.append(cmd)
+                self.assertEqual(Path(cmd[3]).read_bytes(), valid_npbind)
+            return ''
+
+        with patch.object(universal_mod, 'PKGTOOL_EXE', fake_pkgtool), \
+             patch.object(universal_mod, 'ROOT', self.tmp), \
+             patch.object(universal_mod, '_load_core_module', side_effect=_load_real), \
+             patch.object(universal_mod, '_stream_subprocess', side_effect=fake_stream):
+            dest = universal_mod.run_universal_merge(
+                base_pkg=base_pkg,
+                update_pkg=upd_pkg,
+                packager_path=packager,
+            )
+
+        self.assertEqual(len(restore_cmds), 1)
+        self.assertEqual(restore_cmds[0][0], str(fake_pkgtool))
+        self.assertLess(verbs_in_order.index('img_create'), verbs_in_order.index('pkg_restorenpbind'))
+        self.assertLess(verbs_in_order.index('pkg_restorenpbind'), verbs_in_order.index('img_verify'))
+        merge_report = json.loads((dest / 'merge-report.json').read_text(encoding='utf-8'))
+        self.assertTrue(merge_report['npbind_preserved'])
+
+        # Audit all core/static/*.py scripts that invoke subprocess to ensure CREATE_NO_WINDOW is applied
+        for rel in (
+            'core/static/build.py',
+            'core/static/compile.py',
+            'core/static/package.py',
+            'core/static/recover_original.py',
+            'core/static/restore_npbind.py',
+            'core/static/stage_package.py',
+            'core/static/verify_fs.py',
+            'core/static/verify_package.py',
+        ):
+            src = (repo_root / rel).read_text(encoding='utf-8')
+            self.assertIn('creationflags=', src, f'{rel} is missing creationflags=CREATE_NO_WINDOW')
+        stage_src = (repo_root / 'core/static/stage_package.py').read_text(encoding='utf-8')
+        self.assertEqual(stage_src.count('creationflags=creation'), 2)
 
 
 if __name__ == '__main__':

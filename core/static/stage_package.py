@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 
@@ -93,15 +94,16 @@ def main():
     prune_disallowed_sce_sys(stage,ROOT/'stock/generated-metadata',package_mode=package_mode)
     tool=Path(config['packager'])
     project=ROOT/'staging/RB4DX-static.gp4'
+    creation=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
     if not project.exists():
         base=Path(config['base_pkg']) if config.get('base_pkg') else None
         content_id=config.get('content_id','UP8802-CUSA02084_00-ROCKBAND4PS40000')
         subprocess.run(build_gp4_create_command(tool,project,base_pkg=base,package_mode=package_mode,content_id=content_id),
-                       cwd=tool.parent,check=True)
+                       cwd=tool.parent,check=True,creationflags=creation)
     log=bytearray()
     for entry in sorted(stage.iterdir()):
         p=subprocess.run([str(tool),'gp4_file_add','--force','--pfs_compression','enable',str(entry),entry.name,str(project)],cwd=tool.parent,
-                         stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+                         stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=creation)
         log.extend(p.stdout)
         (ROOT/'staging/gp4-file-add.log').write_bytes(log)
         if p.returncode:

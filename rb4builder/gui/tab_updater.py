@@ -10,6 +10,7 @@ from ..common import ROOT
 from .inspector import (
     PROFILES, can_safely_replace_in_place, evaluate_compatibility,
     format_pkg_summary, inspect_pkg_file, pinned_plugin_commit,
+    resolve_profile_for_pkgs,
 )
 from .universal import get_compiled_eboot_cache, run_rb4dx_updater_task
 from .updater import (
@@ -303,6 +304,14 @@ class UpdaterTab(QWidget):
         self.clear_pkg_btn.setVisible(True)
         self.settings['last_game_dir'] = str(info.path.parent)
         self.settings['saved_rb4_pkg'] = str(info.path)
+        matched_profile = resolve_profile_for_pkgs([info], fallback=self.current_profile())
+        if matched_profile != self.current_profile():
+            pidx = self.profile_combo.findData(matched_profile)
+            if pidx >= 0:
+                self.profile_combo.blockSignals(True)
+                self.profile_combo.setCurrentIndex(pidx)
+                self.profile_combo.blockSignals(False)
+                self.settings['profile_id'] = matched_profile
         if not silent:
             self.log_message.emit(f'Loaded {info.path.name}: {format_pkg_summary(info)}')
             if info.role in ('base', 'update'):

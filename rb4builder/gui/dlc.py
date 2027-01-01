@@ -427,17 +427,18 @@ def build_dlc_merged_pkgs(items, *, content_id_base, pack_title, max_split_gib=2
             sub = work / f'batch-{idx + 1}' / ('extract-' + uuid.uuid4().hex[:6])
             sub.mkdir(parents=True, exist_ok=True)
             try:
-                run(pkgtool_command('pkg_extract', str(item.path), str(sub), exe=pkgtool), capture=True)
+                run(pkgtool_command('pkg_extract', '--passcode', '0' * 32, str(item.path), str(sub), exe=pkgtool), capture=True)
             except RuntimeError as exc:
                 friendly = format_pkgtool_error(exc, pkg_label=item.path.name)
                 if friendly:
                     raise RuntimeError(friendly) from exc
                 raise
+            extract_root = (sub / 'uroot') if (sub / 'uroot').is_dir() else sub
             # Overlay non-sce_sys payload files into combined staging
-            for f in sub.rglob('*'):
+            for f in extract_root.rglob('*'):
                 if not f.is_file():
                     continue
-                rel = f.relative_to(sub)
+                rel = f.relative_to(extract_root)
                 if rel.parts and rel.parts[0].lower() == 'sce_sys':
                     continue
                 target = stage / rel

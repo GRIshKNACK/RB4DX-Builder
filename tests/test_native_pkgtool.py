@@ -267,10 +267,32 @@ class NativeWindowsPkgToolTests(unittest.TestCase):
                     )
 
             self.assertEqual(len(seen_cmds), 2)
-            self.assertEqual(seen_cmds[0][:3], [str(fake_exe), 'pkg_extract', str(base_path)])
-            self.assertEqual(seen_cmds[1][:3], [str(fake_exe), 'pkg_extract', str(upd_path)])
+            self.assertEqual(
+                seen_cmds[0][:5],
+                [str(fake_exe), 'pkg_extract', '--passcode', '0' * 32, str(base_path)],
+            )
+            self.assertEqual(
+                seen_cmds[1][:5],
+                [str(fake_exe), 'pkg_extract', '--passcode', '0' * 32, str(upd_path)],
+            )
             for cmd in seen_cmds:
                 self.assertFalse(any(tok.lower().startswith('wsl') for tok in cmd))
+
+    def test_flatten_uroot_and_liborbispkg_ekpfs_zero_passcode_fallback_patch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / 'stage'
+            (stage / 'uroot/sce_sys').mkdir(parents=True)
+            (stage / 'uroot/eboot.bin').write_bytes(b'EBOOT')
+            (stage / 'uroot/sce_sys/param.sfo').write_bytes(b'SFO')
+            universal_mod._flatten_uroot(stage)
+            self.assertFalse((stage / 'uroot').exists())
+            self.assertEqual((stage / 'eboot.bin').read_bytes(), b'EBOOT')
+            self.assertEqual((stage / 'sce_sys/param.sfo').read_bytes(), b'SFO')
+
+        patch_text = (common.ROOT / 'patches/liborbispkg.patch').read_text(encoding='utf-8')
+        self.assertIn('EkPfsFromPasscode', patch_text)
+        self.assertIn('pkg.CheckEkpfs(explicitKey)', patch_text)
+        self.assertIn('pkg.CheckPasscode(new string(\'0\', 32))', patch_text)
 
     def test_dlc_merger_uses_native_pkgtool_and_formats_encrypted_pkg_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -309,7 +331,10 @@ class NativeWindowsPkgToolTests(unittest.TestCase):
                     )
 
             self.assertEqual(len(recorded), 1)
-            self.assertEqual(recorded[0][:3], [str(fake_exe), 'pkg_extract', str(dlc_path)])
+            self.assertEqual(
+                recorded[0][:5],
+                [str(fake_exe), 'pkg_extract', '--passcode', '0' * 32, str(dlc_path)],
+            )
             self.assertNotIn('wsl', recorded[0])
 
 

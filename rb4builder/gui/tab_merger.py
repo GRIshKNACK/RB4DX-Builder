@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
 from ..common import ROOT
 from .inspector import (
     evaluate_compatibility, format_pkg_summary, inspect_pkg_file,
-    route_dropped_game_pkgs,
+    resolve_profile_for_pkgs, route_dropped_game_pkgs,
 )
 from .universal import run_builder_task
 from .widgets import CompatibilityBadge, DropZoneFrame, WorkerThread
@@ -271,7 +271,9 @@ class GameMergerTab(QWidget):
             mode = 'rb4dx_standalone' if self.standalone_app_cb.isChecked() else 'rb4dx_patch'
         else:
             mode = 'universal_merge'
-        res = evaluate_compatibility(mode, self._active_pkgs(), self.settings.get('profile_id', 'us-02.21'))
+        active = self._active_pkgs()
+        profile_id = resolve_profile_for_pkgs(active, fallback=self.settings.get('profile_id', 'us-02.21'))
+        res = evaluate_compatibility(mode, active, profile_id)
         self.compat_badge.set_state(res.level, res.badge, res.detail)
         can_run = res.level in ('ok', 'warn') and self._worker is None
         if apply_dx and not self.deluxe_path:

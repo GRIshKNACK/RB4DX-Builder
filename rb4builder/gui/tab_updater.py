@@ -12,6 +12,7 @@ from .inspector import (
     format_pkg_summary, inspect_pkg_file, pinned_plugin_commit,
     resolve_profile_for_pkgs,
 )
+from .lan_sender import find_newest_pkg_in_path
 from .preflight import (
     check_workspace_disk_space, confirm_disk_space_or_warn, estimate_rb4dx_update_required_bytes,
 )
@@ -34,6 +35,8 @@ class UpdaterTab(QWidget):
     task_state_changed = Signal(str, str)
     busy_changed = Signal(bool)
     deluxe_source_changed = Signal(str, str)  # (path, nightly_badge_text)
+    build_pkg_created = Signal(str)
+    send_to_lan_requested = Signal(str)
 
     def __init__(self, settings, *, app_root=None, nightly_downloader=None, parent=None):
         super().__init__(parent)
@@ -45,6 +48,7 @@ class UpdaterTab(QWidget):
         self.latest_ps4_asset = None
         self.plugin_upstream_changed = False
         self.last_output_dir = None
+        self.last_output_pkg = None
         self._build_warnings = []
         self._worker = None
         self._update_worker = None
@@ -171,12 +175,17 @@ class UpdaterTab(QWidget):
         self.open_out_btn = QPushButton('Open Output Folder')
         self.open_out_btn.setEnabled(False)
         self.open_out_btn.clicked.connect(self._open_output)
+        self.send_to_lan_btn = QPushButton('Send to LAN')
+        self.send_to_lan_btn.setEnabled(False)
+        self.send_to_lan_btn.setToolTip('Load the built PKG into LAN Sender and switch to the LAN Sender tab')
+        self.send_to_lan_btn.clicked.connect(self._send_to_lan)
         act_row.addWidget(self.build_btn)
         act_row.addWidget(self.cancel_btn)
         act_row.addSpacing(8)
         act_row.addWidget(self.replace_cb)
         act_row.addStretch()
         act_row.addWidget(self.open_out_btn)
+        act_row.addWidget(self.send_to_lan_btn)
         layout.addLayout(act_row)
 
         rivals_note = QLabel(
@@ -621,9 +630,11 @@ class UpdaterTab(QWidget):
             )
         replace = self.replace_cb.isEnabled() and self.replace_cb.isChecked()
         self.last_output_dir = None
+        self.last_output_pkg = None
         self._build_warnings = []
         self.warning_banner.setVisible(False)
         self.open_out_btn.setEnabled(False)
+        self.send_to_lan_btn.setEnabled(False)
         self.build_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.busy_changed.emit(True)
@@ -668,12 +679,21 @@ class UpdaterTab(QWidget):
             self.cancel_btn.setEnabled(False)
 
     def _on_build_done(self, dest):
-        self.last_output_dir = Path(dest)
+        dest_path = Path(dest)
+        self.last_output_dir = dest_path.parent if dest_path.is_file() else dest_path
+        self.last_output_pkg = find_newest_pkg_in_path(dest_path)
         self.open_out_btn.setEnabled(self.last_output_dir.exists())
+        self.send_to_lan_btn.setEnabled(self.last_output_pkg is not None and self.last_output_pkg.is_file())
         warn_suffix = f' ({len(self._build_warnings)} warning(s))' if self._build_warnings else ''
         self.status_message.emit(f'Update complete: {self.last_output_dir.name}{warn_suffix}')
         self.task_state_changed.emit('completed', 'Build Complete')
         self._refresh_eboot_cache_label()
+        if self.last_output_pkg is not None and self.last_output_pkg.is_file():
+            self.build_pkg_created.emit(str(self.last_output_pkg))
+
+    def _send_to_lan(self):
+        if self.last_output_pkg is not None and self.last_output_pkg.is_file():
+            self.send_to_lan_requested.emit(str(self.last_output_pkg))
 
     def _on_build_failed(self, err):
         if 'cancel' in str(err).lower():

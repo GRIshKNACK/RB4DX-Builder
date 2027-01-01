@@ -2,7 +2,7 @@
 from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 from ..common import ROOT
@@ -10,7 +10,7 @@ from .inspector import format_pkg_summary, inspect_pkg_file
 from .lan_sender import (
     DEFAULT_FTP_DIR, DEFAULT_FTP_PORT, DEFAULT_HTTP_PORT, DEFAULT_RPI_PORT,
     PS5_ETAHEN_FTP_PORT, SingleFilePkgServer, TransferCancelledError,
-    detect_local_lan_ip, find_latest_dist_pkg, format_eta,
+    detect_local_lan_ip, find_latest_dist_pkg, format_eta, is_cgnat_or_non_lan_ip,
     push_to_remote_package_installer, test_ftp_connection, upload_pkg_via_ftp,
 )
 from .widgets import (
@@ -33,6 +33,8 @@ class LanSenderTab(QWidget):
         self._app_root = Path(app_root) if app_root is not None else ROOT
         self.selected_pkg_path = None
         self.selected_pkg_info = None
+        self._lan_ip_user_overridden = False
+        self._last_tested_console_ip = ''
 
         self._ftp_worker = None
         self._ftp_test_worker = None
@@ -55,15 +57,17 @@ class LanSenderTab(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setStyleSheet('QScrollArea { background: transparent; border: none; }')
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.NoFrame)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_area.setStyleSheet('QScrollArea { background: transparent; border: none; }')
         container = QWidget()
         container.setStyleSheet('background: transparent;')
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(16, 14, 16, 12)
-        layout.setSpacing(12)
+        layout.setContentsMargins(14, 12, 14, 14)
+        layout.setSpacing(10)
 
         # Card 1: PKG Selection (drag-and-drop / Browse / Load Latest Build)
         self.pkg_drop = DropZoneFrame(accept_dirs=False, extensions={'.pkg'})
@@ -93,10 +97,22 @@ class LanSenderTab(QWidget):
         pkg_row.addWidget(self.clear_pkg_btn)
         self.pkg_drop._layout.addLayout(pkg_row)
 
+        pkg_sub_row = QHBoxLayout()
+        pkg_sub_row.setContentsMargins(0, 0, 0, 0)
+        pkg_sub_row.setSpacing(8)
         self.pkg_meta_label = QLabel('')
         self.pkg_meta_label.setStyleSheet('color: #94a3b8; font-size: 11px;')
         self.pkg_meta_label.setVisible(False)
-        self.pkg_drop._layout.addWidget(self.pkg_meta_label)
+        self.auto_load_cb = QCheckBox('Auto-fill newly built PKGs')
+        self.auto_load_cb.setChecked(bool(self.settings.get('lan_auto_load_latest_build', True)))
+        self.auto_load_cb.setToolTip(
+            'Automatically populate PKG to Send when Game Merger, RB4DX Updater, or DLC Merger finishes '
+            '(paused while an FTP upload or HTTP server is active).'
+        )
+        self.auto_load_cb.toggled.connect(lambda _checked: self.settings_changed.emit())
+        pkg_sub_row.addWidget(self.pkg_meta_label, 1)
+        pkg_sub_row.addWidget(self.auto_load_cb)
+        self.pkg_drop._layout.addLayout(pkg_sub_row)
         layout.addWidget(self.pkg_drop)
 
         # Card 2: Console & Network Target Settings
@@ -123,11 +139,15 @@ class LanSenderTab(QWidget):
         self.console_ip_edit = QLineEdit(saved_ip)
         self.console_ip_edit.setPlaceholderText('e.g. 192.168.1.50 (PS4 / PS5)')
         self.console_ip_edit.textChanged.connect(self._on_target_changed)
+        self.console_ip_edit.editingFinished.connect(self._auto_refresh_lan_ip_if_allowed)
+
+        port_spin_style = 'QSpinBox { padding: 5px 6px; }'
 
         self.ftp_port_spin = QSpinBox()
         self.ftp_port_spin.setRange(1, 65535)
         self.ftp_port_spin.setValue(int(self.settings.get('lan_ftp_port', DEFAULT_FTP_PORT)))
-        self.ftp_port_spin.setFixedWidth(84)
+        self.ftp_port_spin.setMinimumWidth(92)
+        self.ftp_port_spin.setStyleSheet(port_spin_style)
 
         self.port_2121_btn = QPushButton('2121')
         self.port_2121_btn.setToolTip('PS4 GoldHEN / PS5 ftpsrv & nexHEN default FTP port (2121)')
@@ -159,16 +179,19 @@ class LanSenderTab(QWidget):
         self.rpi_port_spin = QSpinBox()
         self.rpi_port_spin.setRange(1, 65535)
         self.rpi_port_spin.setValue(int(self.settings.get('lan_rpi_port', DEFAULT_RPI_PORT)))
-        self.rpi_port_spin.setFixedWidth(84)
+        self.rpi_port_spin.setMinimumWidth(92)
+        self.rpi_port_spin.setStyleSheet(port_spin_style)
 
         self.http_port_spin = QSpinBox()
         self.http_port_spin.setRange(1024, 65535)
         self.http_port_spin.setValue(int(self.settings.get('lan_http_port', DEFAULT_HTTP_PORT)))
-        self.http_port_spin.setFixedWidth(84)
+        self.http_port_spin.setMinimumWidth(92)
+        self.http_port_spin.setStyleSheet(port_spin_style)
         self.http_port_spin.valueChanged.connect(self._update_http_url_preview)
 
         self.lan_ip_edit = QLineEdit(detect_local_lan_ip(saved_ip))
         self.lan_ip_edit.setPlaceholderText('Local PC IPv4 (auto-detected)')
+        self.lan_ip_edit.textEdited.connect(self._on_lan_ip_edited_by_user)
         self.lan_ip_edit.textChanged.connect(self._update_http_url_preview)
         self.detect_ip_btn = QPushButton('Detect IP')
         self.detect_ip_btn.clicked.connect(self.detect_lan_ip)
@@ -264,10 +287,15 @@ class LanSenderTab(QWidget):
         http_title = QLabel('HTTP Stream & Remote Package Installer (RPI / DPI)')
         http_title.setStyleSheet('font-weight: 700; color: #f8fafc;')
         self.http_badge = CompatibilityBadge('Server Stopped')
+        self.http_stats_label = QLabel('Served: 0.0 MiB · 0 requests')
+        self.http_stats_label.setStyleSheet(
+            'color: #94a3b8; font-family: "Cascadia Code", "Consolas", monospace; font-size: 11px;'
+        )
         http_head.addWidget(http_title)
         http_head.addSpacing(8)
         http_head.addWidget(self.http_badge)
         http_head.addStretch()
+        http_head.addWidget(self.http_stats_label)
         http_layout.addLayout(http_head)
 
         url_row = QHBoxLayout()
@@ -289,14 +317,9 @@ class LanSenderTab(QWidget):
         self.push_rpi_btn = QPushButton('Push to Remote Package Installer')
         self.push_rpi_btn.setObjectName('PrimaryButton')
         self.push_rpi_btn.clicked.connect(self.start_rpi_push)
-        self.http_stats_label = QLabel('Served: 0.0 MiB · 0 requests')
-        self.http_stats_label.setStyleSheet(
-            'color: #94a3b8; font-family: "Cascadia Code", "Consolas", monospace; font-size: 11px;'
-        )
         http_actions.addWidget(self.http_toggle_btn)
         http_actions.addWidget(self.push_rpi_btn)
-        http_actions.addSpacing(8)
-        http_actions.addWidget(self.http_stats_label, 1)
+        http_actions.addStretch()
         http_layout.addLayout(http_actions)
 
         self.firewall_note = QLabel(
@@ -309,8 +332,8 @@ class LanSenderTab(QWidget):
         layout.addWidget(http_card)
 
         layout.addStretch(1)
-        scroll.setWidget(container)
-        outer.addWidget(scroll)
+        self.scroll_area.setWidget(container)
+        outer.addWidget(self.scroll_area)
 
     # --- Settings & Readiness ---
 
@@ -322,7 +345,26 @@ class LanSenderTab(QWidget):
             'lan_ftp_dir': self.ftp_dir_edit.text().strip() or DEFAULT_FTP_DIR,
             'lan_http_port': int(self.http_port_spin.value()),
             'lan_rpi_port': int(self.rpi_port_spin.value()),
+            'lan_auto_load_latest_build': self.auto_load_cb.isChecked(),
         }
+
+    def is_transfer_active(self) -> bool:
+        """Return True while an FTP upload or HTTP PKG server is actively running."""
+        return (
+            self._ftp_worker is not None
+            or (self._http_server is not None and self._http_server.is_running)
+        )
+
+    def maybe_auto_load_built_pkg(self, pkg_path) -> bool:
+        """Auto-fill PKG to Send after a build finishes, unless disabled or a transfer/server is active."""
+        if not self.auto_load_cb.isChecked() or self.is_transfer_active():
+            return False
+        pkg = Path(pkg_path)
+        if not pkg.is_file():
+            return False
+        self.set_selected_pkg(pkg)
+        self.log_message.emit(f'[LAN] Auto-loaded newly built PKG: {pkg.name}')
+        return True
 
     def refresh_readiness(self):
         has_pkg = self.selected_pkg_path is not None and self.selected_pkg_path.is_file()
@@ -345,7 +387,20 @@ class LanSenderTab(QWidget):
     def _on_target_changed(self):
         self.refresh_readiness()
 
+    def _on_lan_ip_edited_by_user(self, _text):
+        self._lan_ip_user_overridden = True
+
+    def _auto_refresh_lan_ip_if_allowed(self, target_ip=None, *, force_if_non_lan=False):
+        if self._lan_ip_user_overridden and not (force_if_non_lan and is_cgnat_or_non_lan_ip(self.lan_ip_edit.text())):
+            return
+        target = str(target_ip if target_ip is not None else self.console_ip_edit.text()).strip()
+        detected = detect_local_lan_ip(target)
+        if detected and detected != self.lan_ip_edit.text().strip():
+            self.lan_ip_edit.setText(detected)
+            self._update_http_url_preview()
+
     def detect_lan_ip(self):
+        self._lan_ip_user_overridden = False
         detected = detect_local_lan_ip(self.console_ip_edit.text().strip())
         self.lan_ip_edit.setText(detected)
         self.log_message.emit(f'[LAN] Detected local IPv4 address: {detected}')
@@ -462,17 +517,24 @@ class LanSenderTab(QWidget):
 
     def _on_ftp_test_done(self, res):
         if res.ok:
+            if res.host and res.host != self._last_tested_console_ip:
+                self._auto_refresh_lan_ip_if_allowed(res.host, force_if_non_lan=True)
+                self._last_tested_console_ip = res.host
             self.ftp_badge.set_state('ok', f'Connected ({res.port})', res.welcome or res.message)
             self.ftp_stats_label.setText(res.message)
             self.log_message.emit(f'[FTP] {res.message}')
+            self.task_state_changed.emit('completed', 'Connected')
+            self.status_message.emit(f'Connected to {res.host}:{res.port}')
         else:
             self.ftp_badge.set_state('block', 'Unreachable', res.message)
             self.ftp_stats_label.setText(res.message)
             self.error_message.emit(res.message)
+            self.task_state_changed.emit('failed', 'Failed')
 
     def _on_ftp_test_failed(self, err):
         self.ftp_badge.set_state('block', 'FTP Error', err)
         self.error_message.emit(f'FTP test failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
 
     def _clear_ftp_test_worker(self):
         self._ftp_test_worker = None
@@ -577,6 +639,7 @@ class LanSenderTab(QWidget):
         self._http_stats_timer.start()
         self._poll_http_stats()
         self.log_message.emit(f'[HTTP] Serving {self.selected_pkg_path.name} at {url}')
+        self.task_state_changed.emit('completed', 'HTTP Ready')
         self.status_message.emit(f'HTTP server running on port {server.actual_port}.')
         self.settings_changed.emit()
         self.refresh_readiness()

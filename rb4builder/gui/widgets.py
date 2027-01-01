@@ -492,6 +492,11 @@ class CollapsibleLogDrawer(QWidget):
         self.set_expanded(not self._expanded)
         self.toggled.emit(self._expanded)
 
+    def set_status(self, message: str):
+        """Update footer status text and restore healthy neutral styling (clears prior red error state)."""
+        self.status_label.setStyleSheet('color: #cbd5e1; font-weight: 600;')
+        self.status_label.setText(str(message or ''))
+
     def append_log(self, line):
         self.log_view.appendPlainText(line)
 

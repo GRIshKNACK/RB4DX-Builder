@@ -3,7 +3,7 @@
 ; Never bundles orbis-pub-cmd.exe or CyB1K PS4-Fake-PKG-Tools-3.87.
 
 #ifndef AppVersion
-  #define AppVersion "0.4.0"
+  #define AppVersion "0.4.1"
 #endif
 #ifndef ReleaseVersion
   #define ReleaseVersion AppVersion

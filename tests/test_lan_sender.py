@@ -131,15 +131,15 @@ class PortableModeIsolationTests(unittest.TestCase):
         self.assertIn("'rb4builder.gui.lan_sender'", spec_text)
         self.assertIn("'rb4builder.gui.tab_lan'", spec_text)
 
-        # Version 0.4.0 consistency everywhere
-        self.assertEqual(GUI_VERSION, '0.4.0')
-        self.assertIn('#define AppVersion "0.4.0"', iss_text)
-        self.assertIn("$appVersion = '0.4.0'", workflow_text)
+        # Version 0.4.1 consistency everywhere
+        self.assertEqual(GUI_VERSION, '0.4.1')
+        self.assertIn('#define AppVersion "0.4.1"', iss_text)
+        self.assertIn("$appVersion = '0.4.1'", workflow_text)
         vi_spec = importlib.util.spec_from_file_location('packaging_version_info_check', REPO_ROOT / 'packaging/version_info.py')
         vi_mod = importlib.util.module_from_spec(vi_spec)
         vi_spec.loader.exec_module(vi_mod)
         with patch.dict(os.environ, {'APP_VERSION': ''}):
-            self.assertEqual(vi_mod.read_app_version(REPO_ROOT), '0.4.0')
+            self.assertEqual(vi_mod.read_app_version(REPO_ROOT), '0.4.1')
 
 
 class LanHttpServerAndRpiTests(unittest.TestCase):
@@ -508,9 +508,148 @@ class LanFtpAndGuiTests(unittest.TestCase):
             self.assertEqual(reloaded['lan_ftp_dir'], '/data/pkg/')
             self.assertEqual(reloaded['lan_http_port'], 18088)
             self.assertEqual(reloaded['lan_rpi_port'], 12801)
+            self.assertTrue(reloaded['lan_auto_load_latest_build'])
         finally:
             if win.lan_tab._http_server is not None:
                 win.lan_tab.stop_http_server()
+            app.processEvents()
+
+    def test_detect_local_lan_ip_prefers_rfc1918_and_target_subnet_over_tailscale_cgnat(self):
+        # 1. Even if UDP probe returns a Tailscale CGNAT IP (100.64.0.0/10), prefer real 192.168.x.x LAN host IP
+        picked = detect_local_lan_ip(
+            '192.168.6.22',
+            route_probe=lambda host, port=80: '100.100.50.12',
+            host_addrs_provider=lambda: ['127.0.0.1', '100.100.50.12', '169.254.10.5', '192.168.6.15', '10.0.0.8'],
+        )
+        self.assertEqual(picked, '192.168.6.15')
+
+        # 2. Matching target /24 subnet beats another RFC 1918 subnet
+        picked_subnet = detect_local_lan_ip(
+            '10.20.30.40',
+            route_probe=lambda host, port=80: '100.88.1.2',
+            host_addrs_provider=lambda: ['192.168.1.50', '10.20.30.5', '100.88.1.2'],
+        )
+        self.assertEqual(picked_subnet, '10.20.30.5')
+
+        # 3. With no target IP, still prefers 192.168.x.x over 100.64.0.0/10 Tailscale VPN
+        picked_default = detect_local_lan_ip(
+            '',
+            route_probe=lambda host, port=80: '100.70.1.9',
+            host_addrs_provider=lambda: ['100.70.1.9', '192.168.50.12'],
+        )
+        self.assertEqual(picked_default, '192.168.50.12')
+
+        # 4. Falls back to CGNAT only if NO RFC 1918 or other routable LAN IP exists
+        picked_cgnat = detect_local_lan_ip(
+            '',
+            route_probe=lambda host, port=80: '100.70.1.9',
+            host_addrs_provider=lambda: ['127.0.0.1', '169.254.1.2', '100.70.1.9'],
+        )
+        self.assertEqual(picked_cgnat, '100.70.1.9')
+
+    def test_auto_fill_send_to_lan_status_reset_scroll_area_and_port_widths(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication, QScrollArea
+        from rb4builder.gui.lan_sender import FtpTestResult
+        from rb4builder.gui.main_window import MainWindow
+
+        app_root = self.tmp / 'handoff-app'
+        app_root.mkdir()
+        merge_out = app_root / 'dist/merged-run'
+        merge_out.mkdir(parents=True)
+        merged_pkg = merge_out / 'UP8802-CUSA02084_00-ROCKBAND4PS40000-A0100-V0221.pkg'
+        merged_pkg.write_bytes(b'\x7fCNT' + b'\x00' * 1024)
+
+        upd_out = app_root / 'dist/updater-run'
+        upd_out.mkdir(parents=True)
+        upd_pkg = upd_out / 'RB4DX_Updated.pkg'
+        upd_pkg.write_bytes(b'\x7fCNT' + b'\x00' * 1024)
+
+        dlc_out = app_root / 'dist/dlc-run'
+        dlc_out.mkdir(parents=True)
+        dlc_pkg = dlc_out / 'RB4DX_DLC_Mega.pkg'
+        dlc_pkg.write_bytes(b'\x7fCNT' + b'\x00' * 1024)
+
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow(
+            settings_path=self.tmp / 'handoff-settings.json',
+            app_root=app_root,
+            dotnet_detector=lambda: '8.0.404',
+        )
+        try:
+            lan = win.lan_tab
+
+            # 1. Scroll container & widened port inputs fitting 5-digit port 12800 without clipping
+            self.assertIsInstance(lan.scroll_area, QScrollArea)
+            self.assertTrue(lan.scroll_area.widgetResizable())
+            self.assertGreaterEqual(lan.http_port_spin.minimumWidth(), 80)
+            self.assertGreaterEqual(lan.rpi_port_spin.minimumWidth(), 80)
+            lan.rpi_port_spin.setValue(12800)
+            self.assertEqual(lan.rpi_port_spin.text(), '12800')
+
+            # 2. Auto-fill enabled by default -> Game Merger completion populates LAN Sender automatically
+            self.assertTrue(lan.auto_load_cb.isChecked())
+            self.assertFalse(win.merger_tab.send_to_lan_btn.isEnabled())
+            win.merger_tab._on_done(merge_out)
+            self.assertTrue(win.merger_tab.send_to_lan_btn.isEnabled())
+            self.assertEqual(lan.selected_pkg_path, merged_pkg.resolve())
+
+            # 3. When auto-fill is UNCHECKED, RB4DX Updater completion does NOT overwrite LAN Sender
+            lan.auto_load_cb.setChecked(False)
+            win.updater_tab._on_build_done(upd_out)
+            self.assertTrue(win.updater_tab.send_to_lan_btn.isEnabled())
+            self.assertEqual(lan.selected_pkg_path, merged_pkg.resolve())
+
+            # 4. Clicking Send to LAN on RB4DX Updater loads upd_pkg and switches to LAN Sender tab
+            win.tabs.setCurrentWidget(win.updater_tab)
+            win.updater_tab.send_to_lan_btn.click()
+            self.assertEqual(win.tabs.currentWidget(), lan)
+            self.assertEqual(lan.selected_pkg_path, upd_pkg.resolve())
+
+            # 5. Re-enable auto-fill, start HTTP server -> active server protects LAN Sender from auto-overwrite
+            lan.auto_load_cb.setChecked(True)
+            lan.http_port_spin.setValue(18089)
+            lan.start_http_server(bind_host='127.0.0.1')
+            self.assertTrue(lan.is_transfer_active())
+            win.dlc_tab._on_merge_done((dlc_out, [{'content_id': 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'}]))
+            self.assertTrue(win.dlc_tab.send_to_lan_btn.isEnabled())
+            self.assertEqual(lan.selected_pkg_path, upd_pkg.resolve())  # untouched while server active
+
+            # Stop server -> DLC Send to LAN loads dlc_pkg and switches tab cleanly
+            lan.stop_http_server()
+            win.tabs.setCurrentWidget(win.dlc_tab)
+            win.dlc_tab.send_to_lan_btn.click()
+            self.assertEqual(win.tabs.currentWidget(), lan)
+            self.assertEqual(lan.selected_pkg_path, dlc_pkg.resolve())
+
+            # 6. Prior red 'Error — see log.' footer status is cleared by successful FTP Test Connection
+            win.log_drawer.append_error('FTP connection failed (192.168.6.22:2121): timed out')
+            win.log_drawer.set_failed_state('Failed')
+            self.assertEqual(win.log_drawer.status_label.text(), 'Error — see log.')
+            self.assertIn('#fca5a5', win.log_drawer.status_label.styleSheet())
+
+            with patch('rb4builder.gui.tab_lan.detect_local_lan_ip', return_value='192.168.6.15'):
+                lan._on_ftp_test_done(FtpTestResult(
+                    ok=True,
+                    host='192.168.6.22',
+                    port=2121,
+                    welcome='220 GoldHEN',
+                    remote_dir='/data/pkg',
+                    remote_dir_exists=True,
+                    message='Connected to 192.168.6.22:2121 (/data/pkg ready).',
+                ))
+            self.assertEqual(win.log_drawer.status_label.text(), 'Connected to 192.168.6.22:2121')
+            self.assertNotIn('#fca5a5', win.log_drawer.status_label.styleSheet())
+            self.assertEqual(win.log_drawer.progress_bar.text(), 'Connected')
+            self.assertEqual(lan.lan_ip_edit.text(), '192.168.6.15')
+
+            # 7. Editing Console IP triggers auto-detect when user hasn't manually overridden LAN IP
+            with patch('rb4builder.gui.tab_lan.detect_local_lan_ip', return_value='192.168.9.10'):
+                lan.console_ip_edit.setText('192.168.9.55')
+                lan.console_ip_edit.editingFinished.emit()
+            self.assertEqual(lan.lan_ip_edit.text(), '192.168.9.10')
+        finally:
+            win.close()
             app.processEvents()
 
 

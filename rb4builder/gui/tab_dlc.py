@@ -13,6 +13,7 @@ from .dlc import (
     inspect_dlc_pkg, is_rivals_expansion_cid, next_content_id,
     plan_dlc_batches, resolve_dlc_duplicates, resolve_initial_dlc_content_id,
 )
+from .lan_sender import find_newest_pkg_in_path
 from .preflight import (
     check_workspace_disk_space, confirm_disk_space_or_warn, estimate_dlc_merge_required_bytes,
 )
@@ -27,12 +28,15 @@ class DlcMergerTab(QWidget):
     task_state_changed = Signal(str, str)
     busy_changed = Signal(bool)
     settings_changed = Signal()
+    build_pkg_created = Signal(str)
+    send_to_lan_requested = Signal(str)
 
     def __init__(self, settings, parent=None):
         super().__init__(parent)
         self.settings = settings
         self.items = []
         self.last_output_dir = None
+        self.last_output_pkg = None
         self._last_built_cid = str(self.settings.get('dlc_last_built_content_id') or '').strip()
         self._active_merge_cid = ''
         self._inspect_worker = None
@@ -147,10 +151,15 @@ class DlcMergerTab(QWidget):
         self.open_out_btn = QPushButton('Open Output')
         self.open_out_btn.setEnabled(False)
         self.open_out_btn.clicked.connect(self._open_output)
+        self.send_to_lan_btn = QPushButton('Send to LAN')
+        self.send_to_lan_btn.setEnabled(False)
+        self.send_to_lan_btn.setToolTip('Load the built DLC PKG into LAN Sender and switch to the LAN Sender tab')
+        self.send_to_lan_btn.clicked.connect(self._send_to_lan)
         act_row.addWidget(self.summary_label, 1)
         act_row.addWidget(self.build_btn)
         act_row.addWidget(self.cancel_btn)
         act_row.addWidget(self.open_out_btn)
+        act_row.addWidget(self.send_to_lan_btn)
         out_layout.addLayout(act_row)
         layout.addWidget(out_card)
 
@@ -395,7 +404,9 @@ class DlcMergerTab(QWidget):
             )
         self._active_merge_cid = cid
         self.last_output_dir = None
+        self.last_output_pkg = None
         self.open_out_btn.setEnabled(False)
+        self.send_to_lan_btn.setEnabled(False)
         self.build_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.busy_changed.emit(True)
@@ -431,8 +442,20 @@ class DlcMergerTab(QWidget):
 
     def _on_merge_done(self, payload):
         dest, outputs = payload
-        self.last_output_dir = Path(dest)
+        dest_path = Path(dest)
+        self.last_output_dir = dest_path.parent if dest_path.is_file() else dest_path
+        self.last_output_pkg = find_newest_pkg_in_path(dest_path)
+        if self.last_output_pkg is None and outputs:
+            for entry in reversed(outputs):
+                if isinstance(entry, dict):
+                    cand = entry.get('path') or entry.get('pkg_path') or entry.get('output_pkg')
+                    if cand:
+                        resolved = find_newest_pkg_in_path(cand if Path(cand).is_absolute() else (self.last_output_dir / cand))
+                        if resolved is not None:
+                            self.last_output_pkg = resolved
+                            break
         self.open_out_btn.setEnabled(self.last_output_dir.exists())
+        self.send_to_lan_btn.setEnabled(self.last_output_pkg is not None and self.last_output_pkg.is_file())
         last_built = ''
         if outputs and isinstance(outputs[-1], dict) and outputs[-1].get('content_id'):
             last_built = str(outputs[-1]['content_id']).strip()
@@ -448,6 +471,12 @@ class DlcMergerTab(QWidget):
             self.log_message.emit(f'Content ID advanced for next DLC pack: {next_cid}')
         self.status_message.emit(f'Merged {len(outputs)} DLC PKG(s)')
         self.task_state_changed.emit('completed', 'Build Complete')
+        if self.last_output_pkg is not None and self.last_output_pkg.is_file():
+            self.build_pkg_created.emit(str(self.last_output_pkg))
+
+    def _send_to_lan(self):
+        if self.last_output_pkg is not None and self.last_output_pkg.is_file():
+            self.send_to_lan_requested.emit(str(self.last_output_pkg))
 
     def _on_merge_failed(self, err):
         if 'cancel' in str(err).lower():

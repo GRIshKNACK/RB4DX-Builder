@@ -143,7 +143,7 @@ class MainWindow(QMainWindow):
         self.byo_card.packager_imported.connect(self._on_byo_packager_imported)
         self.byo_card.setup_completed.connect(self._on_first_time_setup_completed)
         self.byo_card.log_message.connect(self.log_drawer.append_log)
-        self.byo_card.status_message.connect(self.log_drawer.status_label.setText)
+        self.byo_card.status_message.connect(self.log_drawer.set_status)
         self.byo_card.error_message.connect(self.log_drawer.append_error)
         self.byo_card.progress_changed.connect(self.log_drawer.set_progress)
         self.byo_card.task_state_changed.connect(self._on_task_state_changed)
@@ -156,22 +156,26 @@ class MainWindow(QMainWindow):
         for tab in (self.updater_tab, self.merger_tab):
             tab.log_message.connect(self.log_drawer.append_log)
             tab.warning_message.connect(self.log_drawer.append_warning)
-            tab.status_message.connect(self.log_drawer.status_label.setText)
+            tab.status_message.connect(self.log_drawer.set_status)
             tab.error_message.connect(self.log_drawer.append_error)
             tab.progress_changed.connect(self.log_drawer.set_progress)
             tab.task_state_changed.connect(self._on_task_state_changed)
             tab.busy_changed.connect(self._on_worker_busy_changed)
+            tab.build_pkg_created.connect(self.lan_tab.maybe_auto_load_built_pkg)
+            tab.send_to_lan_requested.connect(self._on_send_to_lan_requested)
 
         self.dlc_tab.log_message.connect(self.log_drawer.append_log)
-        self.dlc_tab.status_message.connect(self.log_drawer.status_label.setText)
+        self.dlc_tab.status_message.connect(self.log_drawer.set_status)
         self.dlc_tab.error_message.connect(self.log_drawer.append_error)
         self.dlc_tab.progress_changed.connect(self.log_drawer.set_progress)
         self.dlc_tab.task_state_changed.connect(self._on_task_state_changed)
         self.dlc_tab.busy_changed.connect(self._on_worker_busy_changed)
         self.dlc_tab.settings_changed.connect(self.persist_settings)
+        self.dlc_tab.build_pkg_created.connect(self.lan_tab.maybe_auto_load_built_pkg)
+        self.dlc_tab.send_to_lan_requested.connect(self._on_send_to_lan_requested)
 
         self.lan_tab.log_message.connect(self.log_drawer.append_log)
-        self.lan_tab.status_message.connect(self.log_drawer.status_label.setText)
+        self.lan_tab.status_message.connect(self.log_drawer.set_status)
         self.lan_tab.error_message.connect(self.log_drawer.append_error)
         self.lan_tab.progress_changed.connect(self.log_drawer.set_progress)
         self.lan_tab.task_state_changed.connect(self._on_task_state_changed)
@@ -179,7 +183,7 @@ class MainWindow(QMainWindow):
         self.lan_tab.settings_changed.connect(self.persist_settings)
 
         self.utilities_tab.log_message.connect(self.log_drawer.append_log)
-        self.utilities_tab.status_message.connect(self.log_drawer.status_label.setText)
+        self.utilities_tab.status_message.connect(self.log_drawer.set_status)
         self.utilities_tab.error_message.connect(self.log_drawer.append_error)
         self.utilities_tab.progress_changed.connect(self.log_drawer.set_progress)
         self.utilities_tab.task_state_changed.connect(self._on_task_state_changed)
@@ -263,6 +267,13 @@ class MainWindow(QMainWindow):
         self.settings['saved_deluxe_source'] = path
         self.updater_tab.apply_external_deluxe_source(path, nightly_badge)
         self.persist_settings()
+
+    def _on_send_to_lan_requested(self, pkg_path):
+        pkg = Path(pkg_path)
+        if pkg.is_file():
+            self.lan_tab.set_selected_pkg(pkg)
+            self.tabs.setCurrentWidget(self.lan_tab)
+            self.log_drawer.set_status(f'Loaded {pkg.name} in LAN Sender.')
 
     def _on_tab_changed(self, index):
         if index == self.tabs.indexOf(self.utilities_tab):

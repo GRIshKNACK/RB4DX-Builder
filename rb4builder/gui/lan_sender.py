@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 import ftplib
+import ipaddress
 import json
 import os
 import re
@@ -104,56 +105,177 @@ def normalize_remote_dir(remote_dir: str) -> str:
     return '/' + '/'.join(parts) if parts else '/'
 
 
-def detect_local_lan_ip(target_ip: str = '') -> str:
-    """Detect the PC's local IPv4 address on the route toward target_ip (avoiding 127.0.0.1 when possible)."""
-    probes = []
-    cleaned_target = str(target_ip or '').strip()
-    if cleaned_target:
-        probes.append((cleaned_target, 80))
-    probes.extend([
-        ('192.168.1.1', 80),
-        ('10.0.0.1', 80),
-        ('172.16.0.1', 80),
-        ('8.8.8.8', 80),
-    ])
+_RFC1918_NETWORKS = (
+    ipaddress.ip_network('192.168.0.0/16'),
+    ipaddress.ip_network('10.0.0.0/8'),
+    ipaddress.ip_network('172.16.0.0/12'),
+)
+_CGNAT_NETWORK = ipaddress.ip_network('100.64.0.0/10')
+_LINK_LOCAL_NETWORK = ipaddress.ip_network('169.254.0.0/16')
+_LOOPBACK_NETWORK = ipaddress.ip_network('127.0.0.0/8')
 
-    for host, port in probes:
-        sock = None
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(0.5)
-            sock.connect((host, port))
-            candidate = sock.getsockname()[0]
-            if candidate and not candidate.startswith('127.') and candidate != '0.0.0.0':
-                return candidate
-        except OSError:
-            continue
-        finally:
-            if sock is not None:
-                try:
-                    sock.close()
-                except OSError:
-                    pass
 
+def _parse_ipv4(text: str) -> ipaddress.IPv4Address | None:
+    try:
+        addr = ipaddress.ip_address(str(text or '').strip())
+        return addr if isinstance(addr, ipaddress.IPv4Address) else None
+    except ValueError:
+        return None
+
+
+def _is_rfc1918(addr: ipaddress.IPv4Address) -> bool:
+    return any(addr in net for net in _RFC1918_NETWORKS)
+
+
+def is_cgnat_or_non_lan_ip(ip_text: str) -> bool:
+    """Return True if ip_text is empty, loopback, link-local, unspecified, or CGNAT/Tailscale (100.64.0.0/10)."""
+    addr = _parse_ipv4(ip_text)
+    if addr is None or str(addr) == '0.0.0.0':
+        return True
+    return addr in _LOOPBACK_NETWORK or addr in _LINK_LOCAL_NETWORK or addr in _CGNAT_NETWORK
+
+
+def _default_udp_route_probe(host: str, port: int = 80) -> str | None:
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.5)
+        sock.connect((host, port))
+        return sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _default_host_ipv4_addrs() -> list[str]:
+    found = []
+    seen = set()
     try:
         _, _, addrs = socket.gethostbyname_ex(socket.gethostname())
         for addr in addrs:
-            if addr and not addr.startswith('127.') and not addr.startswith('169.254.') and addr != '0.0.0.0':
-                return addr
+            if addr not in seen:
+                seen.add(addr)
+                found.append(addr)
     except OSError:
         pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = info[4][0]
+            if addr not in seen:
+                seen.add(addr)
+                found.append(addr)
+    except OSError:
+        pass
+    return found
 
-    return '127.0.0.1'
+
+def _rank_lan_candidate(
+    addr: ipaddress.IPv4Address,
+    *,
+    target_addr: ipaddress.IPv4Address | None,
+    from_target_probe: bool,
+    order_index: int,
+) -> tuple[int, int, int]:
+    """Lower tuple sorts first: strongly prefer RFC 1918 LAN IPs (especially same subnet as target) over CGNAT/VPN."""
+    if str(addr) == '0.0.0.0':
+        return (9, 0, order_index)
+    if addr in _LOOPBACK_NETWORK:
+        return (6, 0, order_index)
+    if addr in _LINK_LOCAL_NETWORK:
+        return (5, 0, order_index)
+    if addr in _CGNAT_NETWORK:
+        # CGNAT / Tailscale 100.64.0.0/10 — deprioritized behind all real LAN/RFC1918 interfaces
+        same_target_cgnat = 0 if (target_addr is not None and target_addr in _CGNAT_NETWORK) else 1
+        return (4, same_target_cgnat, order_index)
+
+    if _is_rfc1918(addr):
+        # Prefer 192.168/16, then 10/8, then 172.16/12 as tie-breaker
+        rfc_pref = 0 if addr in _RFC1918_NETWORKS[0] else (1 if addr in _RFC1918_NETWORKS[1] else 2)
+        if target_addr is not None and _is_rfc1918(target_addr):
+            if addr.packed[:3] == target_addr.packed[:3]:
+                return (0, 0 if from_target_probe else 1, order_index)
+            if addr.packed[:2] == target_addr.packed[:2]:
+                return (1, 0 if from_target_probe else 1, order_index)
+        if from_target_probe:
+            return (1, rfc_pref, order_index)
+        return (2, rfc_pref, order_index)
+
+    return (3, 0 if from_target_probe else 1, order_index)
 
 
-def find_latest_dist_pkg(root=None) -> Path | None:
-    """Return the most recently modified .pkg file under <root>/dist/, or None if none exist."""
-    dist_dir = (Path(root) if root is not None else ROOT) / 'dist'
-    if not dist_dir.is_dir():
+def detect_local_lan_ip(
+    target_ip: str = '',
+    *,
+    route_probe=None,
+    host_addrs_provider=None,
+) -> str:
+    """Detect the PC's local IPv4 address, strongly preferring private RFC 1918 LAN interfaces.
+
+    Prefers an RFC 1918 address matching target_ip's subnet and avoids loopback (127.0.0.0/8),
+    link-local (169.254.0.0/16), and CGNAT/Tailscale (100.64.0.0/10) whenever a LAN interface exists.
+    """
+    probe_fn = route_probe or _default_udp_route_probe
+    host_fn = host_addrs_provider or _default_host_ipv4_addrs
+
+    cleaned_target = str(target_ip or '').strip()
+    target_addr = _parse_ipv4(cleaned_target)
+
+    # Collect (ip_str, from_target_probe) in priority probe order
+    raw_candidates = []
+    if cleaned_target:
+        probed = probe_fn(cleaned_target, 80)
+        if probed:
+            raw_candidates.append((probed, True))
+    for host in ('192.168.1.1', '10.0.0.1', '172.16.0.1', '8.8.8.8'):
+        probed = probe_fn(host, 80)
+        if probed:
+            raw_candidates.append((probed, False))
+    for addr in host_fn() or ():
+        raw_candidates.append((addr, False))
+
+    dedup = {}
+    for idx, (raw_ip, from_target) in enumerate(raw_candidates):
+        parsed = _parse_ipv4(raw_ip)
+        if parsed is None or str(parsed) == '0.0.0.0':
+            continue
+        key = str(parsed)
+        if key not in dedup:
+            dedup[key] = (parsed, from_target, idx)
+        elif from_target and not dedup[key][1]:
+            dedup[key] = (parsed, True, dedup[key][2])
+
+    if not dedup:
+        return '127.0.0.1'
+
+    best_ip, _, _ = min(
+        dedup.values(),
+        key=lambda item: _rank_lan_candidate(
+            item[0],
+            target_addr=target_addr,
+            from_target_probe=item[1],
+            order_index=item[2],
+        ),
+    )
+    return str(best_ip)
+
+
+def find_newest_pkg_in_path(path) -> Path | None:
+    """Return the newest .pkg file at path (if a .pkg file) or inside path (if a build output directory)."""
+    if not path:
+        return None
+    target = Path(path)
+    if target.is_file():
+        return target.resolve() if target.suffix.lower() == '.pkg' else None
+    if not target.is_dir():
         return None
     newest = None
     newest_mtime = -1.0
-    for candidate in dist_dir.rglob('*.pkg'):
+    for candidate in target.rglob('*.pkg'):
         try:
             if not candidate.is_file():
                 continue
@@ -162,10 +284,16 @@ def find_latest_dist_pkg(root=None) -> Path | None:
                 continue
             if st.st_mtime > newest_mtime:
                 newest_mtime = st.st_mtime
-                newest = candidate
+                newest = candidate.resolve()
         except OSError:
             continue
     return newest
+
+
+def find_latest_dist_pkg(root=None) -> Path | None:
+    """Return the most recently modified .pkg file under <root>/dist/, or None if none exist."""
+    dist_dir = (Path(root) if root is not None else ROOT) / 'dist'
+    return find_newest_pkg_in_path(dist_dir)
 
 
 def _ftp_login(ftp, username: str, password: str):

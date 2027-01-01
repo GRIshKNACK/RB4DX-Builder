@@ -28,7 +28,7 @@
     "version": "18.1.8",
     "release_tag": "toolchain-llvm-18.1.8",
     "url": "https://github.com/GRIshKNACK/RB4DX-Builder/releases/download/toolchain-llvm-18.1.8/llvm-18.1.8-win64-minimal.zip",
-    "sha256": ""
+    "sha256": "73584362c56c8732462010f4d4f11a5de7afafbdc5851b66685b71414a4fc5d0"
   },
   "packager_sha256": "9d136a27a0739555329e46b61208b7105d4c5aea5644cbf8052bfed4250d0e1b",
   "local_overlay_text_sha256": {

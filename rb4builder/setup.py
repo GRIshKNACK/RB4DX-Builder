@@ -263,7 +263,11 @@ def _extract_upstream_llvm_tar_xz(archive, staging_dir, version=LLVM_VERSION, *,
             f'{top_dir}/bin/lld-link.exe',
             f'{top_dir}/bin/llvm-objcopy.exe',
             f'{top_dir}/bin/llvm-readelf.exe',
-            f'{top_dir}/bin/*.dll',
+            f'{top_dir}/bin/api-ms-win-*.dll',
+            f'{top_dir}/bin/msvcp140*.dll',
+            f'{top_dir}/bin/vcruntime140*.dll',
+            f'{top_dir}/bin/ucrtbase.dll',
+            f'{top_dir}/bin/concrt140.dll',
             f'{top_dir}/lib/clang/18/include',
         ]
         options = {'stdout': subprocess.PIPE, 'stderr': subprocess.STDOUT}

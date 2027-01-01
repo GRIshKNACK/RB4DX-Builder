@@ -60,33 +60,35 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
           $topDir = "clang+llvm-$version-x86_64-pc-windows-msvc"
-          # Selective extraction with Windows bsdtar (fast C xz decoder)
+          # Selective extraction with Windows bsdtar (fast C xz decoder) — runtime CRT/VC DLLs only (excludes 387 MB liblldb/libclang/LLVM-C/LTO)
           tar.exe -xf $archive -C $stage --strip-components=1 `
             "$topDir/bin/clang.exe" `
             "$topDir/bin/ld.lld.exe" `
             "$topDir/bin/lld-link.exe" `
             "$topDir/bin/llvm-objcopy.exe" `
             "$topDir/bin/llvm-readelf.exe" `
-            "$topDir/bin/*.dll" `
+            "$topDir/bin/api-ms-win-*.dll" `
+            "$topDir/bin/msvcp140*.dll" `
+            "$topDir/bin/vcruntime140*.dll" `
+            "$topDir/bin/ucrtbase.dll" `
+            "$topDir/bin/concrt140.dll" `
             "$topDir/lib/clang/18/include"
           if ($LASTEXITCODE -ne 0) {
             throw "tar.exe selective extraction failed with exit code $LASTEXITCODE"
           }
 
-          # Also extract LICENSE.TXT if present in the upstream tarball (non-fatal if named differently)
-          tar.exe -xf $archive -C $stage --strip-components=1 "$topDir/LICENSE.TXT" 2>$null
-          if (-not (Test-Path (Join-Path $stage 'LICENSE.TXT'))) {
-            @"
+          @"
           Apache License v2.0 with LLVM Exceptions
+          https://llvm.org/LICENSE.txt
           Upstream LLVM $version (https://github.com/llvm/llvm-project/releases/tag/llvmorg-$version)
           Source SHA-256: $($env:LLVM_UPSTREAM_SHA)
           "@ | Set-Content -Path (Join-Path $stage 'LICENSE.TXT') -Encoding ascii
-          }
 
           $binDir = Join-Path $stage 'bin'
           Get-ChildItem $binDir | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
           $totalBytes = (Get-ChildItem -Path $stage -Recurse -File | Measure-Object -Property Length -Sum).Sum
           Write-Host ("Trimmed uncompressed size: {0:N2} MiB" -f ($totalBytes / 1MB))
+          $global:LASTEXITCODE = 0
 
       - name: Smoke-test trimmed LLVM (version + PS4 cross-compile + Windows DLL link)
         shell: pwsh

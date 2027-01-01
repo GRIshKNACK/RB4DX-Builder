@@ -129,7 +129,7 @@ def _stream_subprocess(args, *, cwd=ROOT, env=None, log_cb=None, step_cb=None, c
         bufsize=1,
         creationflags=creation,
     )
-    step_re = re.compile(r'^(\d+)/(\d+)\s*[·\-:]\s*(.+)$')
+    step_re = re.compile(r'^(\d+)/(\d+)\s*[·\-:|]\s*(.+)$')
     captured = []
     try:
         for line in proc.stdout:
@@ -455,7 +455,7 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
 
     if step_cb:
         step_cb(1, 6, f'Extracting Base PKG ({base_pkg.path.name})...')
-    log(f'1/6 · Extracting Base ({base_pkg.path.name})...')
+    log(f'1/6 - Extracting Base ({base_pkg.path.name})...')
     _stream_subprocess(
         pkgtool_command('pkg_extract', '--passcode', '0' * 32, str(base_pkg.path), str(stage), exe=pkgtool),
         cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
@@ -469,7 +469,7 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
 
     if step_cb:
         step_cb(2, 6, f'Extracting & overlaying Update PKG ({update_pkg.path.name})...')
-    log(f'2/6 · Extracting Update ({update_pkg.path.name}) and overlaying files...')
+    log(f'2/6 - Extracting Update ({update_pkg.path.name}) and overlaying files...')
     _stream_subprocess(
         pkgtool_command('pkg_extract', '--passcode', '0' * 32, str(update_pkg.path), str(upd_tmp), exe=pkgtool),
         cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
@@ -506,7 +506,7 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
 
     if step_cb:
         step_cb(3, 6, 'Pruning disallowed sce_sys entries and building GP4...')
-    log('3/6 · Pruning disallowed sce_sys entries and generating pkg_ps4_app GP4...')
+    log('3/6 - Pruning disallowed sce_sys entries and generating pkg_ps4_app GP4...')
     stage_mod.prune_disallowed_sce_sys(stage, archive_meta, package_mode='app')
     npbind_backup = None
     for extra in ('npbind.dat', 'about/right.sprx'):
@@ -533,7 +533,7 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
 
     if step_cb:
         step_cb(4, 6, 'Building merged standalone PKG (img_create)...')
-    log('4/6 · Running orbis-pub-cmd img_create (this may take several minutes)...')
+    log('4/6 - Running orbis-pub-cmd img_create (this may take several minutes)...')
     _stream_subprocess(
         [packager_path, 'img_create', '--no_progress_bar', '--tmp_path', str(pkg_tmp),
          '--oformat', 'pkg', str(gp4), str(out_dir)],
@@ -550,7 +550,7 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
 
     if step_cb:
         step_cb(5, 6, 'Verifying PKG integrity...')
-    log(f'5/6 · Verifying {pkg_file.name}...')
+    log(f'5/6 - Verifying {pkg_file.name}...')
     _stream_subprocess(
         [packager_path, 'img_verify', '--passcode', '0' * 32,
          '--format_check', 'off', '--integrity_check', 'on', str(pkg_file)],
@@ -581,7 +581,7 @@ def run_universal_merge(*, base_pkg, update_pkg, packager_path,
         'npbind_preserved': npbind_restored,
     })
     shutil.rmtree(work, ignore_errors=True)
-    log(f'6/6 · Done! Merged standalone PKG published to: {dest}')
+    log(f'6/6 - Done! Merged standalone PKG published to: {dest}')
     return dest
 
 
@@ -745,11 +745,11 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
             if m:
                 prx_override = m.group(1).lower()
         manifest, selection = stage_assets(deluxe_path, assets_dir, allow_plugin_prx_sha256=prx_override)
-        log(f'1/6 · Staged {selection["asset_count"]} Nightly assets.')
+        log(f'1/6 - Staged {selection["asset_count"]} Nightly assets.')
 
         if step_cb:
             step_cb(2, 6, 'Extracting existing RB4DX PKG (keeping patched eboot.bin)...')
-        log(f'2/6 · Extracting {pkg_info.path.name} (skipping eboot.bin recompile)...')
+        log(f'2/6 - Extracting {pkg_info.path.name} (skipping eboot.bin recompile)...')
         _stream_subprocess(
             pkgtool_command('pkg_extract', '--passcode', '0' * 32, str(pkg_info.path), str(stage), exe=pkgtool),
             cwd=work, env=env, log_cb=log_cb, cancel_check=cancel_check,
@@ -797,7 +797,7 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
 
         if step_cb:
             step_cb(4, 6, 'Building updated RB4DX PKG (img_create)...')
-        log('4/6 · Running orbis-pub-cmd img_create...')
+        log('4/6 - Running orbis-pub-cmd img_create...')
         _stream_subprocess(
             [packager_path, 'img_create', '--no_progress_bar', '--tmp_path', str(pkg_tmp),
              '--oformat', 'pkg', str(gp4), str(out_dir)],
@@ -814,7 +814,7 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
 
         if step_cb:
             step_cb(5, 6, 'Verifying updated RB4DX PKG integrity...')
-        log(f'5/6 · Verifying {pkg_file.name}...')
+        log(f'5/6 - Verifying {pkg_file.name}...')
         _stream_subprocess(
             [packager_path, 'img_verify', '--passcode', '0' * 32,
              '--format_check', 'off', '--integrity_check', 'on', str(pkg_file)],
@@ -828,7 +828,7 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
             replaced = atomic_replace_pkg_after_verify(pkg_file, pkg_info.path, pkg_info)
             dest = replaced.parent
             (dest / 'SHA256SUMS.txt').write_text(f'{digest}  {replaced.name}\n', encoding='utf-8')
-            log(f'6/6 · Verified and atomically replaced {replaced}')
+            log(f'6/6 - Verified and atomically replaced {replaced}')
         else:
             dest = ROOT / 'dist' / f'rb4dx-nightly-{identity}'
             dest.mkdir(parents=True, exist_ok=True)
@@ -845,7 +845,7 @@ def run_patched_pkg_asset_repack(*, pkg_info, deluxe_path, packager_path,
                 'manifest_sha256': selection['manifest_sha256'],
                 'eboot_sha256': sha256(stage / 'eboot.bin') if (stage / 'eboot.bin').is_file() else '',
             })
-            log(f'6/6 · Published updated RB4DX PKG to {dest}')
+            log(f'6/6 - Published updated RB4DX PKG to {dest}')
         return dest
     finally:
         shutil.rmtree(work, ignore_errors=True)

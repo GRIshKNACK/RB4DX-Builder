@@ -5,8 +5,10 @@ import sys
 
 SPEC_DIR = Path(SPECPATH).resolve()
 REPO_ROOT = SPEC_DIR.parent
-if str(SPEC_DIR) not in sys.path:
-    sys.path.insert(0, str(SPEC_DIR))
+for _p in (str(REPO_ROOT), str(SPEC_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+from rb4builder.common import collect_core_script_imports
 from version_info import build_vs_version_info
 
 APP_ICON = str(REPO_ROOT / 'docs/images/app-icon.ico')
@@ -34,11 +36,31 @@ datas = [
     (str(REPO_ROOT / 'THIRD_PARTY_NOTICES.md'), '.'),
 ]
 
-hiddenimports = [
+_explicit_hiddenimports = [
+    # Stdlib modules required by dynamically executed core/**/*.py scripts (runpy / --run-script)
+    'base64',
+    'ctypes',
+    'datetime',
+    'difflib',
+    'hashlib',
+    'json',
+    'os',
+    'pathlib',
+    're',
+    'shutil',
+    'struct',
+    'subprocess',
+    'sys',
+    'tempfile',
+    'xml',
+    'xml.etree',
+    'xml.etree.ElementTree',
+    # Third-party binary inspection libraries used by core/**/*.py
     'capstone',
     'capstone.x86',
     'capstone.x86_const',
     'elftools',
+    'elftools.elf',
     'elftools.elf.elffile',
     'rb4builder.common',
     'rb4builder.inputs',
@@ -64,6 +86,7 @@ hiddenimports = [
     'rb4builder.gui.updater',
     'rb4builder.gui.widgets',
 ]
+hiddenimports = sorted(set(_explicit_hiddenimports) | set(collect_core_script_imports(REPO_ROOT / 'core')))
 
 gui_a = Analysis(
     [str(REPO_ROOT / 'gui.py')],

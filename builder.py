@@ -1,15 +1,50 @@
 """Command-line entry point; build locally, never deploy to a console."""
 import argparse
+import importlib
 import json
 import runpy
 import sys
 import tarfile
 import zipfile
-from rb4builder.common import ROOT
+from rb4builder.common import BUNDLE_ROOT, ROOT, collect_core_script_imports
+
+
+def _configure_utf8_stdio():
+    """Ensure piped stdout/stderr on Windows always emit UTF-8 without cp1252 mojibake."""
+    for stream_name in ('stdout', 'stderr'):
+        stream = getattr(sys, stream_name, None)
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding='utf-8', errors='replace')
+            except Exception:
+                pass
+
+
+def check_frozen_imports(core_dir=None) -> tuple[list[str], list[tuple[str, str]]]:
+    """Import every non-local module referenced by core/**/*.py and report any missing ones."""
+    required = collect_core_script_imports(core_dir if core_dir is not None else (BUNDLE_ROOT / 'core'))
+    missing = []
+    for mod_name in required:
+        try:
+            importlib.import_module(mod_name)
+        except Exception as exc:
+            missing.append((mod_name, f'{type(exc).__name__}: {exc}'))
+    return required, missing
 
 
 def main(argv=None):
+    _configure_utf8_stdio()
     raw_args = list(sys.argv[1:] if argv is None else argv)
+    if len(raw_args) >= 1 and raw_args[0] == '--check-frozen-imports':
+        required, missing = check_frozen_imports()
+        if missing:
+            print('Missing frozen imports required by core/**/*.py:', file=sys.stderr)
+            for mod_name, err in missing:
+                print(f'  - {mod_name}: {err}', file=sys.stderr)
+            sys.exit(1)
+        print(f'Frozen imports OK: verified {len(required)} module(s) required by core/**/*.py.', flush=True)
+        return
     if len(raw_args) >= 2 and raw_args[0] == '--run-script':
         script_path = raw_args[1]
         sys.argv = [script_path, *raw_args[2:]]

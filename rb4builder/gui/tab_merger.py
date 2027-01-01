@@ -18,7 +18,7 @@ from .preflight import (
 )
 from .rb4dx_nightly import download_nightly_rb4dx_to_inputs
 from .universal import run_builder_task
-from .widgets import CompatibilityBadge, DropZoneFrame, WorkerThread
+from .widgets import CompatibilityBadge, DropZoneFrame, WorkerThread, show_error_dialog
 
 MISSING_RB4DX_ZIP_HINT = (
     'Click "Get Nightly" or "Browse ZIP" to add RB4DX-PS4.zip, '
@@ -434,7 +434,7 @@ class GameMergerTab(QWidget):
             return
         self.error_message.emit(f'Nightly download failed: {err}')
         self.task_state_changed.emit('failed', 'Failed')
-        QMessageBox.warning(self, 'RB4DX Nightly Download Failed', str(err))
+        show_error_dialog(self, 'RB4DX Nightly Download Failed', str(err), icon=QMessageBox.Warning)
 
     def _on_nightly_finished(self):
         self._nightly_worker = None
@@ -584,7 +584,7 @@ class GameMergerTab(QWidget):
             return
         self.error_message.emit(f'Game merge failed: {err}')
         self.task_state_changed.emit('failed', 'Failed')
-        QMessageBox.critical(self, 'Merge Failed', str(err))
+        show_error_dialog(self, 'Merge Failed', str(err))
 
     def _on_finished(self):
         self._worker = None

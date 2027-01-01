@@ -343,7 +343,7 @@ def build(values, evidence, compile_only=False, *,
         write_json(work / 'config.json', config)
         if reuse_work:
             reused = step(
-                '1-3/8 · Reusing verified compiled executable and staged Deluxe assets...',
+                '1-3/8 - Reusing verified compiled executable and staged Deluxe assets...',
                 lambda: reuse_compiled_work(
                     reuse_work, work, evidence,
                     expected_stock_sha=profile()['eboot_sha256'],
@@ -365,14 +365,14 @@ def build(values, evidence, compile_only=False, *,
             state['eboot_sha256'] = compiled['output_sha256']
             state['two_builds_identical'] = compiled['two_builds_identical']
         else:
-            manifest, selection = step('1/8 · Staging selected Deluxe assets...',
+            manifest, selection = step('1/8 - Staging selected Deluxe assets...',
                                        lambda: stage_assets(values['deluxe'], work / 'assets',
                                                             allow_plugin_prx_sha256=allow_plugin_prx_sha256))
             write_json(work / 'stock/assets-manifest.json', manifest)
             write_json(work / 'deluxe-selection.json', selection)
             if not selection['reference_assets_match']:
                 print('WARNING: Selected Deluxe assets differ from the tested reference manifest and will be recorded as untested compatibility.', flush=True)
-            step('2/8 · Extracting and verifying the stock executable...',
+            step('2/8 - Extracting and verifying the stock executable...',
                  lambda: pkg('pkg_extractfile', config['update_pkg'], 'eboot.bin', 'stock/eboot.bin'))
             eboot_override = check_stock_eboot_sha256(
                 sha256(work / 'stock/eboot.bin'), profile()['eboot_sha256'],
@@ -385,7 +385,7 @@ def build(values, evidence, compile_only=False, *,
             if len(read_json(work / 'stock/inspection.json')['hooks']) != 19:
                 raise RuntimeError('Hook set does not match the validated profile.')
             core('imports.py')
-            step('3/8 · Verifying filesystem logic and compiling two executables...',
+            step('3/8 - Verifying filesystem logic and compiling two executables...',
                  lambda: [core(script) for script in ('native/prepare_adapter.py', 'static/verify_fs.py',
                                                      'static/build.py', 'static/audit_binary.py')])
             compiled = read_json(work / 'static/build-report.json')
@@ -404,7 +404,7 @@ def build(values, evidence, compile_only=False, *,
             print('Compilation and static audit complete; no PKG was built.', flush=True)
             return work
         stage = work / 'staging/stock-update'
-        step('4/8 · Extracting original game files and preserving metadata...',
+        step('4/8 - Extracting original game files and preserving metadata...',
              lambda: core('static/recover_original.py'))
         metadata = stage / 'sce_sys'
         metadata.mkdir(exist_ok=True)
@@ -448,15 +448,15 @@ def build(values, evidence, compile_only=False, *,
             pkg('sfo_deleteentry', 'staging/stock-update/sce_sys/param.sfo', name)
         shutil.copyfile(work / 'stock/eboot.bin', stage / 'eboot.bin')
         step_5_label = (
-            '5/8 · Staging standalone full-app GP4 project (pkg_ps4_app)...'
+            '5/8 - Staging standalone full-app GP4 project (pkg_ps4_app)...'
             if package_mode == 'app' else
-            '5/8 · Staging update GP4 project against base 01.00 (pkg_ps4_patch)...'
+            '5/8 - Staging update GP4 project against base 01.00 (pkg_ps4_patch)...'
         )
         step(step_5_label,
              lambda: [core(script) for script in ('static/stage_package.py', 'static/fix_playgo.py')])
-        step('6/8 · Building full PKG; this stage may take several minutes...',
+        step('6/8 - Building full PKG; this stage may take several minutes...',
              lambda: core('static/package.py'))
-        step('7/8 · Restoring original NP/trophy binding and verifying package...',
+        step('7/8 - Restoring original NP/trophy binding and verifying package...',
              lambda: [core(script) for script in ('static/restore_npbind.py', 'static/verify_package.py')])
         verification = read_json(work / 'static/package-verification.json')
         output_name = verification.get('output_name', NAME)
@@ -466,7 +466,7 @@ def build(values, evidence, compile_only=False, *,
         report = make_build_report(identity, evidence, selection, tool_versions, source_hashes, compiled, verification)
         destination = ROOT / 'dist' / identity
         destination.mkdir(parents=True, exist_ok=False)
-        step('8/8 · Saving verified PKG and build report...',
+        step('8/8 - Saving verified PKG and build report...',
              lambda: shutil.move(str(work / 'dist' / output_name), str(destination / output_name)))
         write_json(destination / 'build-report.json', report)
         (destination / 'SHA256SUMS.txt').write_text(verification['sha256'] + '  ' + output_name + '\n', encoding='utf-8')
@@ -527,9 +527,9 @@ def resume_packaging(work_dir):
                    log=work / 'logs' / (Path(script).stem + '.log'))
 
     try:
-        step('6/8 · Building full PKG; this stage may take several minutes...',
+        step('6/8 - Building full PKG; this stage may take several minutes...',
              lambda: core('static/package.py'))
-        step('7/8 · Restoring original NP/trophy binding and verifying package...',
+        step('7/8 - Restoring original NP/trophy binding and verifying package...',
              lambda: [core(script) for script in ('static/restore_npbind.py', 'static/verify_package.py')])
         verification = read_json(work / 'static/package-verification.json')
         output_name = verification.get('output_name', NAME)
@@ -539,7 +539,7 @@ def resume_packaging(work_dir):
         if destination.exists():
             destination = ROOT / 'dist' / (identity + '-' + uuid.uuid4().hex[:6])
         destination.mkdir(parents=True, exist_ok=False)
-        step('8/8 · Saving verified PKG and build report...',
+        step('8/8 - Saving verified PKG and build report...',
              lambda: shutil.move(str(work / 'dist' / output_name), str(destination / output_name)))
         write_json(destination / 'build-report.json', report)
         (destination / 'SHA256SUMS.txt').write_text(verification['sha256'] + '  ' + output_name + '\n', encoding='utf-8')

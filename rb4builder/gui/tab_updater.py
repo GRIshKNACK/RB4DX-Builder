@@ -23,7 +23,7 @@ from .updater import (
     check_github_updates, download_nightly_asset, load_nightly_cache_meta,
 )
 from .widgets import (
-    CollapsibleSection, CompatibilityBadge, DropZoneFrame, WorkerThread,
+    CollapsibleSection, CompatibilityBadge, DropZoneFrame, WorkerThread, show_error_dialog,
 )
 
 
@@ -624,7 +624,7 @@ class UpdaterTab(QWidget):
             return
         self.error_message.emit(f'Nightly download failed: {err}')
         self.task_state_changed.emit('failed', 'Failed')
-        QMessageBox.warning(self, 'RB4DX Nightly Download Failed', str(err))
+        show_error_dialog(self, 'RB4DX Nightly Download Failed', str(err), icon=QMessageBox.Warning)
 
     def _handle_worker_log(self, line):
         if line.strip().startswith('WARNING:'):
@@ -734,7 +734,7 @@ class UpdaterTab(QWidget):
             return
         self.error_message.emit(f'RB4DX update failed: {err}')
         self.task_state_changed.emit('failed', 'Failed')
-        QMessageBox.critical(self, 'Update Failed', str(err))
+        show_error_dialog(self, 'Update Failed', str(err))
 
     def _on_build_finished(self):
         self._worker = None

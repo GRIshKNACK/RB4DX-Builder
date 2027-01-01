@@ -19,7 +19,7 @@ from .pkg_verifier import (
 )
 from .updater import APP_RELEASES_PAGE_URL, check_app_update
 from .widgets import (
-    CompatibilityBadge, DropZoneFrame, WorkerThread, format_byte_size,
+    CompatibilityBadge, DropZoneFrame, WorkerThread, format_byte_size, show_error_dialog,
 )
 
 
@@ -685,4 +685,4 @@ class UtilitiesTab(QWidget):
             self.refresh_workspace()
         except Exception as exc:
             self.error_message.emit(f'Cleanup error: {exc}')
-            QMessageBox.critical(self, 'Cleanup Error', str(exc))
+            show_error_dialog(self, 'Cleanup Error', str(exc))

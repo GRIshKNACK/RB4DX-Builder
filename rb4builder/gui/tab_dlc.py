@@ -18,7 +18,7 @@ from .lan_sender import find_newest_pkg_in_path
 from .preflight import (
     check_workspace_disk_space, confirm_disk_space_or_warn, estimate_dlc_merge_required_bytes,
 )
-from .widgets import DropZoneFrame, WorkerThread
+from .widgets import DropZoneFrame, WorkerThread, show_error_dialog
 
 
 class DlcMergerTab(QWidget):
@@ -236,7 +236,7 @@ class DlcMergerTab(QWidget):
             self.log_message.emit(f'Exported {count} song/entry row(s) to {dest_path}')
         except Exception as exc:
             self.error_message.emit(f'Song list export failed: {exc}')
-            QMessageBox.critical(self, 'Export Failed', str(exc))
+            show_error_dialog(self, 'Export Failed', str(exc))
 
     def _enqueue_paths(self, paths):
         pkg_files = []
@@ -514,7 +514,7 @@ class DlcMergerTab(QWidget):
             return
         self.error_message.emit(f'DLC merge failed: {err}')
         self.task_state_changed.emit('failed', 'Failed')
-        QMessageBox.critical(self, 'DLC Merge Failed', str(err))
+        show_error_dialog(self, 'DLC Merge Failed', str(err))
 
     def _on_merge_finished(self):
         self._build_worker = None

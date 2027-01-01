@@ -1584,10 +1584,10 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parents[1]
 
-        # 1. Version bump check (0.4.2)
-        self.assertEqual(GUI_VERSION, '0.4.2')
+        # 1. Version bump check (0.4.3)
+        self.assertEqual(GUI_VERSION, '0.4.3')
         iss_text = (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8')
-        self.assertIn('#define AppVersion "0.4.2"', iss_text)
+        self.assertIn('#define AppVersion "0.4.3"', iss_text)
 
         # 2. Username / home-path scrubbing + build-report summary + 100-line tail in Copy Diagnostics
         dirty = (
@@ -1916,15 +1916,15 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parents[1]
 
-        # 1. Version 0.4.2 consistency across GUI, version_info, Inno Setup, and workflow
-        self.assertEqual(GUI_VERSION, '0.4.2')
-        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_042', repo_root / 'packaging/version_info.py')
+        # 1. Version 0.4.3 consistency across GUI, version_info, Inno Setup, and workflow
+        self.assertEqual(GUI_VERSION, '0.4.3')
+        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_043', repo_root / 'packaging/version_info.py')
         vi_helper = importlib.util.module_from_spec(vi_spec)
         vi_spec.loader.exec_module(vi_helper)
         with os.environ.get('APP_VERSION') and patch.dict(os.environ, {'APP_VERSION': ''}) or patch.dict(os.environ, {}, clear=False):
-            self.assertEqual(vi_helper.read_app_version(repo_root), '0.4.2')
-        self.assertIn('#define AppVersion "0.4.2"', (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8'))
-        self.assertIn("$appVersion = '0.4.2'", (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8'))
+            self.assertEqual(vi_helper.read_app_version(repo_root), '0.4.3')
+        self.assertIn('#define AppVersion "0.4.3"', (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8'))
+        self.assertIn("$appVersion = '0.4.3'", (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8'))
 
         # 2. Content ID auto-increment helper (default, custom prefix, rollover, no-digits)
         cid_0001 = 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'
@@ -2507,6 +2507,92 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         )
         self.assertIn('1 utf-8 UTF8-OK | SHA-256 OK.', out)
         self.assertNotIn('\ufffd', out)
+
+    def test_frozen_core_imports_ascii_stage_headers_and_bounded_error_dialogs_v043(self):
+        import os
+        import re
+        import subprocess
+        import sys
+        from rb4builder.common import collect_core_script_imports
+        from rb4builder.gui.widgets import show_error_dialog, summarize_error_for_dialog
+
+        repo_root = Path(__file__).resolve().parents[1]
+
+        # 1. AST scan of core/**/*.py finds difflib & all other required stdlib/3rd-party modules
+        core_mods = collect_core_script_imports(repo_root / 'core')
+        for expected in (
+            'base64', 'capstone', 'capstone.x86_const', 'ctypes', 'datetime',
+            'difflib', 'elftools.elf.elffile', 'hashlib', 'json', 'os',
+            'pathlib', 're', 'shutil', 'struct', 'subprocess', 'sys',
+            'tempfile', 'xml.etree.ElementTree',
+        ):
+            self.assertIn(expected, core_mods)
+
+        spec_text = (repo_root / 'packaging/rb4dx-pkgdx.spec').read_text(encoding='utf-8')
+        self.assertIn('collect_core_script_imports', spec_text)
+        for mod in core_mods:
+            self.assertIn(f"'{mod}'", spec_text, f'Expected explicit hiddenimport {mod!r} in rb4dx-pkgdx.spec')
+
+        workflow_text = (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8')
+        self.assertIn('--check-frozen-imports', workflow_text)
+
+        # 2. builder.py --check-frozen-imports passes cleanly with exit 0
+        res = subprocess.run(
+            [sys.executable, str(repo_root / 'builder.py'), '--check-frozen-imports'],
+            cwd=str(repo_root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertIn('Frozen imports OK:', res.stdout)
+
+        # 3. Pure ASCII stage progress headers in pipeline.py & universal.py (no middle-dot mojibake)
+        for rel in ('rb4builder/pipeline.py', 'rb4builder/gui/universal.py'):
+            src = (repo_root / rel).read_text(encoding='utf-8')
+            for lineno, line in enumerate(src.splitlines(), 1):
+                if re.search(r'\b\d+(?:-\d+)?/[68]\b', line):
+                    self.assertNotIn('\u00b7', line, f'Non-ASCII middle dot in {rel}:{lineno}: {line}')
+                    self.assertTrue(line.isascii(), f'Non-ASCII char in stage header {rel}:{lineno}: {line}')
+
+        # 4. Bounded error dialog caps main text and tucks long multi-line tracebacks into detailedText
+        long_output = '\n'.join(
+            ['Command failed with exit code 1.']
+            + [f'stdout progress line {i}: processing entry {i}' for i in range(1, 65)]
+            + [
+                'Traceback (most recent call last):',
+                '  File "core/native/prepare_adapter.py", line 12, in <module>',
+                "ModuleNotFoundError: No module named 'difflib'",
+            ]
+        )
+        summary, details = summarize_error_for_dialog(long_output)
+        self.assertLessEqual(len(summary.splitlines()), 4)
+        self.assertLessEqual(len(summary), 360)
+        self.assertIn("ModuleNotFoundError: No module named 'difflib'", summary)
+        self.assertEqual(details, long_output)
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        box = show_error_dialog(None, 'Merge Failed', long_output, exec_dialog=False)
+        try:
+            self.assertEqual(box.windowTitle(), 'Merge Failed')
+            self.assertLessEqual(len(box.text().splitlines()), 4)
+            self.assertIn("ModuleNotFoundError: No module named 'difflib'", box.text())
+            self.assertEqual(box.detailedText(), long_output)
+        finally:
+            box.close()
+
+        short_box = show_error_dialog(None, 'Short Error', 'Missing base PKG file.', exec_dialog=False)
+        try:
+            self.assertEqual(short_box.text(), 'Missing base PKG file.')
+            self.assertEqual(short_box.detailedText(), '')
+        finally:
+            short_box.close()
+            app.processEvents()
 
 
 if __name__ == '__main__':

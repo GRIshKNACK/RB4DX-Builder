@@ -65,7 +65,7 @@ jobs:
           }
           $appVersion = $version.TrimStart('v')
           if ($appVersion -notmatch '^\d+\.\d+\.\d+') {
-            $appVersion = '0.4.2'
+            $appVersion = '0.4.3'
           }
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "APP_VERSION=$appVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -103,6 +103,10 @@ jobs:
           & (Join-Path $stage "rb4dx-cli.exe") --help | Out-Null
           if ($LASTEXITCODE -ne 0) {
             throw "Frozen rb4dx-cli.exe --help failed with exit code $LASTEXITCODE"
+          }
+          & (Join-Path $stage "rb4dx-cli.exe") --check-frozen-imports
+          if ($LASTEXITCODE -ne 0) {
+            throw "Frozen rb4dx-cli.exe --check-frozen-imports failed with exit code $LASTEXITCODE"
           }
 
           # Mark portable ZIP build as self-contained (settings.json + .cache/tools stay inside extracted folder)

@@ -1,4 +1,5 @@
 from pathlib import Path
+import ast
 import hashlib
 import json
 import os
@@ -151,6 +152,31 @@ def run(args, *, cwd=ROOT, capture=False, log=None, env=None, interactive=False)
         detail = result.stdout.decode('utf-8', errors='replace')[-5000:] if capture else ''
         raise RuntimeError(f'{args[0]} failed (exit code {result.returncode}). {detail}')
     return result.stdout.decode('utf-8', errors='replace').strip() if capture else result
+
+
+def collect_core_script_imports(core_dir=None) -> list[str]:
+    """AST-scan all .py scripts under core/ and return all non-local imported module names."""
+    base = Path(core_dir) if core_dir is not None else (BUNDLE_ROOT / 'core')
+    if not base.is_dir():
+        return []
+    py_files = sorted(p for p in base.rglob('*.py') if '__pycache__' not in p.parts)
+    local_stems = {p.stem for p in py_files}
+    modules = set()
+    for py_file in py_files:
+        tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
+        for node in ast.walk(tree):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names if alias.name]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            for mod_name in names:
+                parts = mod_name.split('.')
+                if parts[0] in local_stems:
+                    continue
+                for i in range(1, len(parts) + 1):
+                    modules.add('.'.join(parts[:i]))
+    return sorted(modules)
 
 
 def profile():

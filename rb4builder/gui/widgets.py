@@ -10,7 +10,7 @@ import threading
 import time
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton,
+    QApplication, QFrame, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 from ..common import ROOT
@@ -229,6 +229,89 @@ def build_diagnostics_text(
     lines.extend(tailed)
     lines.append('```')
     return scrub_sensitive_paths('\n'.join(lines) + '\n', username=username, home_dir=home_dir)
+
+
+_ERROR_LINE_RE = re.compile(
+    r'^(?:[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)|\[Error\]|ERROR:|FATAL:|Process could not be completed:|Log:)',
+    flags=re.IGNORECASE,
+)
+
+
+def summarize_error_for_dialog(error_text: str, *, max_lines: int = 4, max_chars: int = 360) -> tuple[str, str]:
+    """Split a raw multi-line error/traceback into a bounded 2-4 line summary and full details."""
+    raw = str(error_text or '').strip()
+    if not raw:
+        return ('An unexpected error occurred.', '')
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if len(lines) <= max_lines and len(raw) <= max_chars:
+        return ('\n'.join(lines), '')
+
+    selected = []
+    # Headline (first non-empty line)
+    if lines:
+        selected.append(lines[0])
+
+    # Highlight the most informative error/exception line(s) near the tail
+    tail_highlights = []
+    for ln in reversed(lines[1:]):
+        if _ERROR_LINE_RE.match(ln) and ln not in selected and ln not in tail_highlights:
+            tail_highlights.append(ln)
+            if len(tail_highlights) >= 2:
+                break
+    tail_highlights.reverse()
+    if not tail_highlights and len(lines) > 1:
+        for ln in lines[-2:]:
+            if ln not in selected:
+                tail_highlights.append(ln)
+
+    for ln in tail_highlights:
+        if len(selected) < max(2, max_lines - 1):
+            selected.append(ln)
+
+    footer_note = 'Click "Show Details..." or inspect the Log Drawer for the full output.'
+    if len(selected) < max_lines:
+        selected.append(footer_note)
+
+    def _clip(line: str, limit: int) -> str:
+        return line if len(line) <= limit else (line[: max(20, limit - 1)].rstrip() + '…')
+
+    per_line_cap = max(80, max_chars // max(1, len(selected)))
+    bounded = [_clip(ln, per_line_cap) for ln in selected[:max_lines]]
+    summary = '\n'.join(bounded)
+    if len(summary) > max_chars:
+        summary = summary[: max(40, max_chars - 1)].rstrip() + '…'
+    return (summary, raw)
+
+
+def show_error_dialog(
+    parent,
+    title: str,
+    summary: str,
+    details: str = '',
+    *,
+    icon=QMessageBox.Critical,
+    exec_dialog: bool = True,
+) -> QMessageBox:
+    """Display a bounded error dialog with full logs tucked inside Show Details so OK stays on screen."""
+    raw_summary = str(summary or '').strip()
+    raw_details = str(details or '').strip()
+    if raw_details:
+        short_text, overflow = summarize_error_for_dialog(raw_summary)
+        full_details = raw_details if not overflow else f'{overflow}\n\n{raw_details}'
+    else:
+        short_text, full_details = summarize_error_for_dialog(raw_summary)
+
+    box = QMessageBox(parent)
+    box.setIcon(icon)
+    box.setWindowTitle(str(title or 'Error'))
+    box.setText(short_text)
+    box.setStandardButtons(QMessageBox.Ok)
+    if full_details:
+        box.setDetailedText(full_details)
+    box.setMinimumWidth(440)
+    if exec_dialog:
+        box.exec()
+    return box
 
 
 class WorkerThread(QThread):

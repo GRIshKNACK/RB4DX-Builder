@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from ..common import LOCK, ROOT, environment, is_portable_mode, read_json, resolve_cache_dir, sha256
 from ..setup import LLVM_REQUIRED_BINS, detect_windows_dotnet_sdk
 from .universal import _stream_subprocess
-from .widgets import CompatibilityBadge, WorkerThread
+from .widgets import CompatibilityBadge, WorkerThread, show_error_dialog
 
 CYB1K_RELEASES_URL = 'https://github.com/CyB1K/PS4-Fake-PKG-Tools-3.87/releases'
 
@@ -469,7 +469,7 @@ class ByoToolsSetupCard(QFrame):
             return
         self.error_message.emit(f'First-time setup failed: {err}')
         self.task_state_changed.emit('failed', 'Failed')
-        QMessageBox.critical(self, 'First-Time Setup Failed', str(err))
+        show_error_dialog(self, 'First-Time Setup Failed', str(err))
 
     def _on_setup_finished(self):
         self._setup_worker = None
@@ -498,7 +498,7 @@ class ByoToolsSetupCard(QFrame):
         try:
             installed, matches_sha = import_packager_into_tools(path, root=self._root)
         except Exception as exc:
-            QMessageBox.critical(self, 'Import Failed', str(exc))
+            show_error_dialog(self, 'Import Failed', str(exc))
             return
         if not matches_sha:
             QMessageBox.warning(

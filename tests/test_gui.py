@@ -970,7 +970,7 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         self.assertEqual(mock_merge.call_args.kwargs['output_root'], self.tmp / '.cache/merged-staging')
         # Even when a dist/merged-* dir was returned, handoff staged it outside dist/.work before calling builder.py
         self.assertEqual(len(observed_update_paths), 1)
-        staged_arg = observed_update_paths[0]
+        staged_arg = observed_update_paths[0].resolve()
         self.assertFalse(staged_arg.is_relative_to((self.tmp / 'dist').resolve()))
         self.assertFalse(staged_arg.is_relative_to((self.tmp / '.work').resolve()))
         self.assertTrue(staged_arg.is_relative_to((self.tmp / '.cache/merged-staging').resolve()))

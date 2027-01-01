@@ -29,10 +29,10 @@ def _stage_merged_pkg_for_builder(merged_pkg, *, staging_root=None):
     dist_root = (ROOT / 'dist').resolve()
     if not (pkg_path.is_relative_to(work_root) or pkg_path.is_relative_to(dist_root)):
         return pkg_path, None
-    base_dir = Path(staging_root) if staging_root is not None else (ROOT / '.cache/merged-staging')
+    base_dir = (Path(staging_root) if staging_root is not None else (ROOT / '.cache/merged-staging')).resolve()
     handoff_dir = base_dir / f'handoff-{uuid.uuid4().hex[:8]}'
     handoff_dir.mkdir(parents=True, exist_ok=True)
-    staged_pkg = handoff_dir / pkg_path.name
+    staged_pkg = (handoff_dir / pkg_path.name).resolve()
     shutil.move(str(pkg_path), str(staged_pkg))
     return staged_pkg, handoff_dir
 

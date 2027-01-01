@@ -1567,6 +1567,143 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             win.close()
             app.processEvents()
 
+    def test_copy_diagnostics_scrubbing_console_rename_and_app_update_checker_v021(self):
+        import io
+        import json
+        import os
+        import time
+        import urllib.error
+        from rb4builder.gui import GUI_VERSION
+        from rb4builder.gui.tab_utilities import UtilitiesTab
+        from rb4builder.gui.updater import (
+            APP_LATEST_RELEASE_URL, check_app_update, compare_app_versions, parse_semver_tuple,
+        )
+        from rb4builder.gui.widgets import (
+            CollapsibleLogDrawer, build_diagnostics_text, scrub_sensitive_paths,
+        )
+
+        repo_root = Path(__file__).resolve().parents[1]
+
+        # 1. Version bump to 0.2.1
+        self.assertEqual(GUI_VERSION, '0.2.1')
+        iss_text = (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8')
+        self.assertIn('#define AppVersion "0.2.1"', iss_text)
+
+        # 2. Username / home-path scrubbing + build-report summary + 100-line tail in Copy Diagnostics
+        dirty = (
+            r'Failed at C:\Users\secretalice\Desktop\RB4DX\inputs\base.pkg '
+            'and D:/Users/secretalice/AppData/Local/Temp/run.log for user secretalice'
+        )
+        clean = scrub_sensitive_paths(dirty, username='secretalice', home_dir=r'C:\Users\secretalice')
+        self.assertNotIn('secretalice', clean.lower())
+        self.assertIn(r'C:\Users\<user>', clean)
+
+        diag_root = self.tmp / 'diag-root'
+        rep_dir = diag_root / 'dist/20261231T000000Z-abc123'
+        rep_dir.mkdir(parents=True)
+        (rep_dir / 'build-report.json').write_text(json.dumps({
+            'id': '20261231T000000Z-abc123',
+            'profile': 'us-02.21',
+            'package': {'mode': 'app', 'output_name': 'UP8802-CUSA02084_00-ROCKBAND4PS40000-A0100-V0221.pkg', 'sha256': 'a' * 64},
+            'executable': {'output_sha256': 'b' * 64},
+            'warnings': ['non-reference dump'],
+        }), encoding='utf-8')
+
+        many_lines = '\n'.join(f'line {i}: C:\\Users\\secretalice\\work\\f{i}' for i in range(1, 131))
+        diag = build_diagnostics_text(
+            many_lines,
+            app_version=GUI_VERSION,
+            root=diag_root,
+            tail_lines=100,
+            username='secretalice',
+            home_dir=r'C:\Users\secretalice',
+        )
+        self.assertIn('App Version: 0.2.1', diag)
+        self.assertIn('build-report.json', diag)
+        self.assertIn('warnings_count: 1', diag)
+        self.assertIn('last 100 line(s)', diag)
+        self.assertNotIn('line 30:', diag)
+        self.assertIn('line 31:', diag)
+        self.assertIn('line 130:', diag)
+        self.assertNotIn('secretalice', diag.lower())
+
+        # 3. Version comparison & on-demand app update checker (update, up-to-date, rate-limit, offline)
+        self.assertEqual(parse_semver_tuple('v0.2.1'), (0, 2, 1))
+        self.assertEqual(compare_app_versions('0.2.1', 'v0.2.2'), -1)
+        self.assertEqual(compare_app_versions('0.2.1', 'v0.2.1'), 0)
+        self.assertEqual(compare_app_versions('0.2.10', 'v0.2.2'), 1)
+        self.assertEqual(compare_app_versions('0.2.1', 'v0.2.0'), 1)
+
+        seen_urls = []
+        def fake_newer(url):
+            seen_urls.append(url)
+            return {
+                'tag_name': 'v0.2.2',
+                'name': 'v0.2.2',
+                'html_url': 'https://github.com/GRIshKNACK/RB4DX-Builder/releases/tag/v0.2.2',
+                'published_at': '2027-01-02T00:00:00Z',
+            }
+        newer = check_app_update('0.2.1', fetcher=fake_newer)
+        self.assertEqual(seen_urls, [APP_LATEST_RELEASE_URL])
+        self.assertTrue(newer.update_available)
+        self.assertEqual(newer.latest_version, '0.2.2')
+        self.assertEqual(newer.error, '')
+
+        same = check_app_update('0.2.1', fetcher=lambda _u: {'tag_name': 'v0.2.1', 'html_url': 'https://github.com/GRIshKNACK/RB4DX-Builder/releases/tag/v0.2.1'})
+        self.assertFalse(same.update_available)
+        self.assertEqual(same.error, '')
+
+        def rate_limited(_u):
+            raise urllib.error.HTTPError(_u, 403, 'rate limit', hdrs={}, fp=io.BytesIO(b''))
+        rl = check_app_update('0.2.1', fetcher=rate_limited)
+        self.assertFalse(rl.update_available)
+        self.assertIn('rate limit', rl.error.lower())
+
+        def offline(_u):
+            raise urllib.error.URLError('offline')
+        off = check_app_update('0.2.1', fetcher=offline)
+        self.assertFalse(off.update_available)
+        self.assertIn('offline', off.error.lower())
+
+        # 4. UI checks: Copy Diagnostics clipboard feedback + Renamed Console Quick Check + On-demand Utilities update button
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+
+        drawer = CollapsibleLogDrawer(expanded=False, app_root=diag_root, app_version=GUI_VERSION)
+        try:
+            drawer.append_log(r'Loaded C:\Users\secretalice\pkg.pkg')
+            copied = drawer.copy_diagnostics_to_clipboard()
+            self.assertEqual(drawer.copy_diag_btn.text(), 'Copied!')
+            self.assertTrue(drawer._copy_reset_timer.isActive())
+            self.assertIn('App Version: 0.2.1', copied)
+            self.assertEqual(QApplication.clipboard().text(), copied)
+        finally:
+            drawer.close()
+
+        fetch_calls = []
+        util_tab = UtilitiesTab({}, update_fetcher=lambda u: (fetch_calls.append(u) or {'tag_name': 'v0.2.2', 'html_url': 'https://github.com/GRIshKNACK/RB4DX-Builder/releases/tag/v0.2.2'}))
+        try:
+            # Must NEVER query GitHub on startup
+            self.assertEqual(fetch_calls, [])
+            self.assertEqual(util_tab.console_title_label.text(), 'Console Quick Check (PS4 / PS5)')
+            self.assertIn('PS4', util_tab.ps5_output.placeholderText())
+            self.assertIn('PS5', util_tab.ps5_output.placeholderText())
+            self.assertIn('GoldHEN', util_tab.ps5_output.placeholderText())
+
+            util_tab.check_for_app_updates()
+            deadline = time.monotonic() + 5.0
+            while util_tab._app_update_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            self.assertEqual(len(fetch_calls), 1)
+            self.assertIn('v0.2.2', util_tab.app_update_label.text())
+            self.assertIn('https://github.com/GRIshKNACK/RB4DX-Builder/releases/tag/v0.2.2', util_tab.app_update_label.text())
+        finally:
+            util_tab.close()
+            app.processEvents()
+
 
 if __name__ == '__main__':
     unittest.main()

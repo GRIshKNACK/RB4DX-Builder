@@ -29,7 +29,7 @@ class CleanupEntry:
 
 
 def fetch_ps5_static_log(ip, port=2121, timeout=10):
-    """Connect to PS5 ftpsrv and fetch /data/RB4DX/static.log + directory listing."""
+    """Connect to PS4 (GoldHEN/nexHEN) or PS5 FTP server and fetch /data/RB4DX/static.log + directory listing."""
     entries = []
     log_lines = []
     log_exists = False
@@ -45,7 +45,7 @@ def fetch_ps5_static_log(ip, port=2121, timeout=10):
                     log_exists=False,
                     log_text='',
                     directory_entries=[],
-                    error='/data/RB4DX does not exist on PS5 yet (game has not initialized RB4DX).',
+                    error='/data/RB4DX does not exist on the console yet (game has not initialized RB4DX).',
                 )
             buf = io.BytesIO()
             try:

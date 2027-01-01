@@ -1,13 +1,20 @@
 """Reusable PySide6 widgets and background WorkerThread for RB4DX Builder GUI."""
 from pathlib import Path
+import getpass
+import json
+import os
+import platform
+import re
+import sys
 import threading
 import time
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton,
+    QApplication, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
 )
 from ..common import ROOT
+from . import GUI_VERSION
 
 MIB = 1024 ** 2
 GIB = 1024 ** 3
@@ -77,6 +84,151 @@ def find_active_output_pkg_size(work_root=None, *, since_timestamp: float = 0.0)
             if sub.is_dir():
                 _scan_dir(sub)
     return best_size
+
+
+def scrub_sensitive_paths(text: str, *, username: str | None = None, home_dir: str | None = None) -> str:
+    """Scrub local Windows user profile paths and usernames so logs are safe to paste publicly."""
+    result = str(text or '')
+    if not result:
+        return ''
+
+    # 1. Scrub explicit home directory path first (both backslash and forward-slash forms)
+    homes = []
+    if home_dir:
+        homes.append(str(home_dir))
+    else:
+        try:
+            homes.append(str(Path.home()))
+        except Exception:
+            pass
+    for home in homes:
+        norm_bs = home.rstrip('\\/')
+        norm_fs = norm_bs.replace('\\', '/')
+        for variant in (norm_bs, norm_fs):
+            if variant and len(variant) >= 4:
+                result = re.sub(re.escape(variant), r'C:\\Users\\<user>', result, flags=re.IGNORECASE)
+
+    # 2. Scrub any generic Windows Users path (e.g. C:\Users\alice\... or D:/Users/bob/...)
+    result = re.sub(
+        r'([A-Za-z]:\\Users\\)([^\\/\r\n\s"\']+)',
+        r'\1<user>',
+        result,
+        flags=re.IGNORECASE,
+    )
+    result = re.sub(
+        r'([A-Za-z]:/Users/)([^\\/\r\n\s"\']+)',
+        r'\1<user>',
+        result,
+        flags=re.IGNORECASE,
+    )
+
+    # 3. Scrub active username occurrences
+    names = set()
+    if username:
+        names.add(str(username).strip())
+    else:
+        for fn in (getpass.getuser, os.getlogin):
+            try:
+                val = fn()
+                if val:
+                    names.add(str(val).strip())
+            except Exception:
+                pass
+        env_user = os.environ.get('USERNAME', '').strip()
+        if env_user:
+            names.add(env_user)
+
+    for name in sorted(names, key=len, reverse=True):
+        if len(name) >= 2:
+            result = re.sub(r'(?<![A-Za-z0-9_])' + re.escape(name) + r'(?![A-Za-z0-9_])', '<user>', result, flags=re.IGNORECASE)
+
+    return result
+
+
+def load_latest_build_report_summary(root=None) -> dict | None:
+    """Return a compact summary of the most recent report JSON in dist/, if any."""
+    dist_dir = (Path(root) if root is not None else ROOT) / 'dist'
+    if not dist_dir.is_dir():
+        return None
+    candidates = []
+    for report_name in ('build-report.json', 'merge-report.json', 'repack-report.json'):
+        try:
+            for item in dist_dir.iterdir():
+                if item.is_dir():
+                    rf = item / report_name
+                    if rf.is_file():
+                        candidates.append((rf.stat().st_mtime, rf))
+        except OSError:
+            continue
+    if not candidates:
+        return None
+    candidates.sort(key=lambda pair: pair[0], reverse=True)
+    latest_file = candidates[0][1]
+    try:
+        data = json.loads(latest_file.read_text(encoding='utf-8'))
+    except Exception as exc:
+        return {'report_file': f'{latest_file.parent.name}/{latest_file.name}', 'parse_error': str(exc)}
+
+    summary = {
+        'report_file': f'{latest_file.parent.name}/{latest_file.name}',
+        'id': data.get('id', ''),
+        'mode': data.get('mode') or data.get('package', {}).get('mode', ''),
+    }
+    if 'profile' in data:
+        summary['profile'] = data['profile']
+    if 'title_id' in data:
+        summary['title_id'] = data['title_id']
+    pkg = data.get('package')
+    if isinstance(pkg, dict):
+        summary['output_pkg'] = pkg.get('output_name') or pkg.get('name', '')
+        summary['output_sha256'] = pkg.get('sha256', '')
+    elif data.get('output_pkg'):
+        summary['output_pkg'] = data.get('output_pkg')
+        summary['output_sha256'] = data.get('sha256', '')
+    exe = data.get('executable')
+    if isinstance(exe, dict) and exe.get('output_sha256'):
+        summary['eboot_sha256'] = exe['output_sha256']
+    warnings = data.get('warnings')
+    if isinstance(warnings, list):
+        summary['warnings_count'] = len(warnings)
+    return {k: v for k, v in summary.items() if v not in ('', None)}
+
+
+def build_diagnostics_text(
+    log_text: str,
+    *,
+    app_version: str = GUI_VERSION,
+    root=None,
+    tail_lines: int = 100,
+    username: str | None = None,
+    home_dir: str | None = None,
+) -> str:
+    """Build a scrubbed troubleshooting bundle ready to paste into a GitHub issue."""
+    frozen_mode = 'Frozen EXE (PyInstaller)' if getattr(sys, 'frozen', False) else 'Source Python'
+    lines = [
+        '### RB4DX PKGDX Diagnostics',
+        f'- App Version: {app_version}',
+        f'- Runtime Mode: {frozen_mode}',
+        f'- OS: {platform.platform()}',
+        f'- Python: {platform.python_version()}',
+    ]
+    report = load_latest_build_report_summary(root=root)
+    lines.append('')
+    lines.append('#### Latest Build Report')
+    if report:
+        for k, v in report.items():
+            lines.append(f'- {k}: {v}')
+    else:
+        lines.append('- None found in dist/')
+
+    raw_lines = str(log_text or '').splitlines()
+    tailed = raw_lines[-max(1, int(tail_lines)):] if raw_lines else ['(log is empty)']
+    lines.append('')
+    lines.append(f'#### Log Tail (last {len(tailed)} line(s))')
+    lines.append('```text')
+    lines.extend(tailed)
+    lines.append('```')
+    return scrub_sensitive_paths('\n'.join(lines) + '\n', username=username, home_dir=home_dir)
 
 
 class WorkerThread(QThread):
@@ -234,15 +386,21 @@ class CollapsibleLogDrawer(QWidget):
     """Persistent single-line status + live telemetry + progress bar with collapsed-by-default log drawer."""
     toggled = Signal(bool)
 
-    def __init__(self, expanded=False, parent=None):
+    def __init__(self, expanded=False, *, app_root=None, app_version=GUI_VERSION, parent=None):
         super().__init__(parent)
         self._expanded = bool(expanded)
+        self._app_root = Path(app_root) if app_root is not None else ROOT
+        self._app_version = app_version
         self._run_started_mono = None
         self._run_started_wall = 0.0
         self._work_root = None
         self._telemetry_timer = QTimer(self)
         self._telemetry_timer.setInterval(1000)
         self._telemetry_timer.timeout.connect(self._tick_telemetry)
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.setInterval(2000)
+        self._copy_reset_timer.timeout.connect(lambda: self.copy_diag_btn.setText('Copy Diagnostics'))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 4, 0, 0)
@@ -274,6 +432,11 @@ class CollapsibleLogDrawer(QWidget):
         self.progress_bar.setFixedWidth(210)
         self.progress_bar.setFormat('Idle')
         bar.addWidget(self.progress_bar)
+
+        self.copy_diag_btn = QPushButton('Copy Diagnostics')
+        self.copy_diag_btn.setToolTip('Copy scrubbed version, latest build report summary, and recent log lines')
+        self.copy_diag_btn.clicked.connect(self.copy_diagnostics_to_clipboard)
+        bar.addWidget(self.copy_diag_btn)
 
         self.clear_btn = QPushButton('Clear')
         self.clear_btn.clicked.connect(self.clear)
@@ -345,6 +508,21 @@ class CollapsibleLogDrawer(QWidget):
 
     def clear(self):
         self.log_view.clear()
+
+    def copy_diagnostics_to_clipboard(self):
+        """Copy scrubbed diagnostics summary + recent log tail to clipboard with brief feedback."""
+        payload = build_diagnostics_text(
+            self.log_view.toPlainText(),
+            app_version=self._app_version,
+            root=self._app_root,
+            tail_lines=100,
+        )
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(payload)
+        self.copy_diag_btn.setText('Copied!')
+        self._copy_reset_timer.start()
+        return payload
 
     def set_progress(self, current, total, label=''):
         if total and total > 0:

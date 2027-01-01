@@ -1,13 +1,16 @@
-"""Tab 3 — Console (PS5 FTP Quick Check) & Workspace Cleanup Utilities."""
+"""Tab 4 — Console Quick Check (PS4 / PS5 FTP), App Updates, & Workspace Cleanup Utilities."""
+import html
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
+from . import GUI_VERSION
 from .console_utils import (
     delete_workspace_items, fetch_ps5_static_log, scan_workspace_cleanup,
 )
+from .updater import APP_RELEASES_PAGE_URL, check_app_update
 from .widgets import CompatibilityBadge, WorkerThread
 
 
@@ -15,11 +18,13 @@ class UtilitiesTab(QWidget):
     log_message = Signal(str)
     error_message = Signal(str)
 
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, *, update_fetcher=None, parent=None):
         super().__init__(parent)
         self.settings = settings
+        self._update_fetcher = update_fetcher
         self.cleanup_entries = []
         self._ftp_worker = None
+        self._app_update_worker = None
         self._build_ui()
         self.refresh_workspace()
 
@@ -28,22 +33,22 @@ class UtilitiesTab(QWidget):
         layout.setContentsMargins(16, 14, 16, 12)
         layout.setSpacing(12)
 
-        # Card 1: PS5 Quick Check
-        ps5_card = QFrame()
-        ps5_card.setObjectName('Card')
-        ps5_layout = QVBoxLayout(ps5_card)
-        ps5_layout.setContentsMargins(12, 10, 12, 10)
-        ps5_layout.setSpacing(8)
+        # Card 1: Console Quick Check (PS4 / PS5)
+        console_card = QFrame()
+        console_card.setObjectName('Card')
+        console_layout = QVBoxLayout(console_card)
+        console_layout.setContentsMargins(12, 10, 12, 10)
+        console_layout.setSpacing(8)
 
         conn_row = QHBoxLayout()
         conn_row.setSpacing(8)
-        title1 = QLabel('PS5 Quick Check')
-        title1.setStyleSheet('font-weight: 700; color: #e2e8f0;')
-        conn_row.addWidget(title1)
+        self.console_title_label = QLabel('Console Quick Check (PS4 / PS5)')
+        self.console_title_label.setStyleSheet('font-weight: 700; color: #e2e8f0;')
+        conn_row.addWidget(self.console_title_label)
         conn_row.addSpacing(8)
         self.ip_edit = QLineEdit(self.settings.get('ps5_ip', '192.168.6.217'))
-        self.ip_edit.setFixedWidth(135)
-        self.ip_edit.setPlaceholderText('PS5 IP')
+        self.ip_edit.setFixedWidth(145)
+        self.ip_edit.setPlaceholderText('Console IP (PS4 / PS5)')
         conn_row.addWidget(self.ip_edit)
         self.port_spin = QSpinBox()
         self.port_spin.setRange(1, 65535)
@@ -59,15 +64,18 @@ class UtilitiesTab(QWidget):
         self.ps5_badge = CompatibilityBadge('Not Checked')
         conn_row.addWidget(self.ps5_badge)
         conn_row.addStretch()
-        ps5_layout.addLayout(conn_row)
+        console_layout.addLayout(conn_row)
 
         self.ps5_output = QPlainTextEdit()
         self.ps5_output.setObjectName('LogOutput')
         self.ps5_output.setReadOnly(True)
-        self.ps5_output.setPlaceholderText('Fetch /data/RB4DX/static.log via FTP to confirm PIE/GOT hooks and ASLR base.')
-        self.ps5_output.setMaximumHeight(140)
-        ps5_layout.addWidget(self.ps5_output)
-        layout.addWidget(ps5_card)
+        self.ps5_output.setPlaceholderText(
+            'Fetch /data/RB4DX/static.log via FTP from PS4 (GoldHEN / nexHEN) or PS5 '
+            'to confirm PIE/GOT hooks and ASLR base.'
+        )
+        self.ps5_output.setMaximumHeight(130)
+        console_layout.addWidget(self.ps5_output)
+        layout.addWidget(console_card)
 
         # Card 2: Workspace Cleanup
         ws_card = QFrame()
@@ -110,11 +118,80 @@ class UtilitiesTab(QWidget):
         ws_layout.addLayout(ws_actions)
         layout.addWidget(ws_card, 1)
 
+        # Card 3: On-Demand App Update Check (never queries network on startup)
+        upd_card = QFrame()
+        upd_card.setObjectName('Card')
+        upd_row = QHBoxLayout(upd_card)
+        upd_row.setContentsMargins(12, 8, 12, 8)
+        upd_row.setSpacing(10)
+
+        ver_label = QLabel(f'RB4DX PKGDX  v{GUI_VERSION}')
+        ver_label.setStyleSheet('font-weight: 700; color: #e2e8f0;')
+        upd_row.addWidget(ver_label)
+
+        self.check_app_update_btn = QPushButton('Check for Updates')
+        self.check_app_update_btn.clicked.connect(self.check_for_app_updates)
+        upd_row.addWidget(self.check_app_update_btn)
+
+        self.app_update_label = QLabel('Click to check GitHub Releases (on-demand only).')
+        self.app_update_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
+        self.app_update_label.setOpenExternalLinks(True)
+        self.app_update_label.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        upd_row.addWidget(self.app_update_label, 1)
+        layout.addWidget(upd_card)
+
     def collect_settings(self):
         return {
             'ps5_ip': self.ip_edit.text().strip() or '192.168.6.217',
             'ps5_port': self.port_spin.value(),
         }
+
+    def check_for_app_updates(self):
+        if self._app_update_worker is not None:
+            return
+        self.check_app_update_btn.setEnabled(False)
+        self.app_update_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
+        self.app_update_label.setText('Checking GitHub Releases...')
+
+        fetcher = self._update_fetcher
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            return check_app_update(GUI_VERSION, fetcher=fetcher)
+
+        self._app_update_worker = WorkerThread(_task)
+        self._app_update_worker.succeeded.connect(self._on_app_update_result)
+        self._app_update_worker.failed.connect(self._on_app_update_error)
+        self._app_update_worker.finished.connect(self._clear_app_update_worker)
+        self._app_update_worker.start()
+
+    def _clear_app_update_worker(self):
+        self._app_update_worker = None
+        self.check_app_update_btn.setEnabled(True)
+
+    def _on_app_update_result(self, status):
+        if status.error:
+            self.app_update_label.setStyleSheet('color: #fcd34d; font-size: 12px;')
+            self.app_update_label.setText(status.error)
+            self.log_message.emit(f'App update check: {status.error}')
+            return
+        if status.update_available:
+            safe_url = html.escape(status.release_url or APP_RELEASES_PAGE_URL, quote=True)
+            safe_ver = html.escape(f'v{status.latest_version}')
+            self.app_update_label.setStyleSheet('color: #fdba74; font-size: 12px; font-weight: 600;')
+            self.app_update_label.setText(
+                f'Update available: {safe_ver} — '
+                f'<a href="{safe_url}" style="color: #93c5fd;">Open Release Page ↗</a>'
+            )
+            self.log_message.emit(f'App update available: v{status.latest_version} ({status.release_url})')
+        else:
+            self.app_update_label.setStyleSheet('color: #6ee7b7; font-size: 12px; font-weight: 600;')
+            self.app_update_label.setText(f'Up to date (v{status.current_version}).')
+            self.log_message.emit(f'RB4DX PKGDX is up to date (v{status.current_version}).')
+
+    def _on_app_update_error(self, err):
+        self.app_update_label.setStyleSheet('color: #fcd34d; font-size: 12px;')
+        self.app_update_label.setText(f'Update check failed: {err}')
+        self.log_message.emit(f'App update check failed: {err}')
 
     def _fetch_log(self):
         if self._ftp_worker is not None:
@@ -152,12 +229,12 @@ class UtilitiesTab(QWidget):
         badge = f'19 Hooks · base={res.detected_base or "?"}' if res.hooks_active else 'Log Found'
         self.ps5_badge.set_state('ok' if res.hooks_active else 'warn', badge)
         self.ps5_output.setPlainText(res.log_text)
-        self.log_message.emit(f'PS5 check OK: {badge}')
+        self.log_message.emit(f'Console check OK: {badge}')
 
     def _on_ftp_failed(self, err):
         self.ps5_badge.set_state('block', 'FTP Error', err)
         self.ps5_output.setPlainText(err)
-        self.error_message.emit(f'PS5 FTP error: {err}')
+        self.error_message.emit(f'Console FTP error: {err}')
 
     def refresh_workspace(self):
         self.cleanup_entries = scan_workspace_cleanup()

@@ -127,7 +127,11 @@ class MainWindow(QMainWindow):
         root.addWidget(self.tabs, 1)
 
         # Collapsed by default; auto-expands only on error
-        self.log_drawer = CollapsibleLogDrawer(expanded=bool(self.settings.get('log_drawer_open', False)))
+        self.log_drawer = CollapsibleLogDrawer(
+            expanded=bool(self.settings.get('log_drawer_open', False)),
+            app_root=self._app_root,
+            app_version=GUI_VERSION,
+        )
         root.addWidget(self.log_drawer)
 
         self.byo_card.packager_imported.connect(self._on_byo_packager_imported)

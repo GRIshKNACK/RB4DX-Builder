@@ -12,9 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 import hashlib
 import json
+import re
+import urllib.error
 import urllib.request
 from ..common import ROOT
 
+APP_LATEST_RELEASE_URL = 'https://api.github.com/repos/GRIshKNACK/RB4DX-Builder/releases/latest'
+APP_RELEASES_PAGE_URL = 'https://github.com/GRIshKNACK/RB4DX-Builder/releases'
 DELUXE_LATEST_RELEASE_URL = 'https://api.github.com/repos/hmxmilohax/Rock-Band-4-Deluxe/releases/latest'
 DELUXE_RELEASES_URL = 'https://api.github.com/repos/hmxmilohax/Rock-Band-4-Deluxe/releases'
 DELUXE_MAIN_COMMIT_URL = 'https://api.github.com/repos/hmxmilohax/Rock-Band-4-Deluxe/commits/main'
@@ -270,3 +274,84 @@ def download_nightly_asset(asset, dest_dir=NIGHTLIES_DIR, progress_cb=None, canc
     meta['latest'] = entry
     save_nightly_cache_meta(meta, dest_dir / 'metadata.json')
     return entry
+
+
+@dataclass
+class AppUpdateStatus:
+    current_version: str
+    latest_version: str = ''
+    release_url: str = APP_RELEASES_PAGE_URL
+    release_name: str = ''
+    published_at: str = ''
+    update_available: bool = False
+    error: str = ''
+
+
+def parse_semver_tuple(version_str: str) -> tuple[int, ...]:
+    """Parse a version tag like 'v0.2.1' or '0.2.10' into a comparable integer tuple."""
+    cleaned = str(version_str or '').strip().lstrip('vV')
+    core = cleaned.split('-', 1)[0].split('+', 1)[0]
+    nums = [int(part) for part in re.findall(r'\d+', core)]
+    return tuple(nums) if nums else (0,)
+
+
+def compare_app_versions(current_version: str, latest_version: str) -> int:
+    """Compare two app versions: -1 if current < latest, 0 if equal, +1 if current > latest."""
+    cur = list(parse_semver_tuple(current_version))
+    lat = list(parse_semver_tuple(latest_version))
+    max_len = max(len(cur), len(lat))
+    cur.extend([0] * (max_len - len(cur)))
+    lat.extend([0] * (max_len - len(lat)))
+    if cur < lat:
+        return -1
+    if cur > lat:
+        return 1
+    return 0
+
+
+def check_app_update(current_version: str, *, fetcher=None) -> AppUpdateStatus:
+    """On-demand check against GRIshKNACK/RB4DX-Builder latest GitHub release."""
+    fetch = fetcher or _fetch_json
+    cur_clean = str(current_version or '').strip().lstrip('vV')
+    try:
+        payload = fetch(APP_LATEST_RELEASE_URL)
+        if not isinstance(payload, dict):
+            return AppUpdateStatus(
+                current_version=cur_clean,
+                error='Unexpected response from GitHub Releases API.',
+            )
+        tag = str(payload.get('tag_name') or '').strip()
+        latest_clean = tag.lstrip('vV')
+        if not latest_clean:
+            return AppUpdateStatus(
+                current_version=cur_clean,
+                error='Latest release tag was missing in GitHub response.',
+            )
+        rel_url = str(payload.get('html_url') or '').strip() or APP_RELEASES_PAGE_URL
+        if not rel_url.startswith('https://github.com/'):
+            rel_url = APP_RELEASES_PAGE_URL
+        update_available = compare_app_versions(cur_clean, latest_clean) < 0
+        return AppUpdateStatus(
+            current_version=cur_clean,
+            latest_version=latest_clean,
+            release_url=rel_url,
+            release_name=str(payload.get('name') or tag),
+            published_at=str(payload.get('published_at') or ''),
+            update_available=update_available,
+            error='',
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code == 403:
+            msg = 'GitHub API rate limit exceeded. Try again later.'
+        elif exc.code == 404:
+            msg = 'No published release found on GitHub yet.'
+        else:
+            msg = f'GitHub returned HTTP {exc.code}.'
+        return AppUpdateStatus(current_version=cur_clean, error=msg)
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return AppUpdateStatus(
+            current_version=cur_clean,
+            error='Could not reach GitHub (offline or network error).',
+        )
+    except Exception as exc:
+        return AppUpdateStatus(current_version=cur_clean, error=f'Update check failed: {exc}')

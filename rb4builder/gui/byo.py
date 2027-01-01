@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
-from ..common import LOCK, ROOT, environment, read_json, resolve_cache_dir, sha256
+from ..common import LOCK, ROOT, environment, is_portable_mode, read_json, resolve_cache_dir, sha256
 from ..setup import LLVM_REQUIRED_BINS, detect_windows_dotnet_sdk
 from .universal import _stream_subprocess
 from .widgets import CompatibilityBadge, WorkerThread
@@ -119,13 +119,14 @@ def check_toolchain_cache_readiness(root=None, *, cache_dir=None) -> ReadinessIt
     if not (cache / 'tools/pkgtool-win-x64/PkgTool.Local.exe').is_file():
         missing.append('PkgTool.Local.exe')
 
-    # Accept either cached portable LLVM or a validated system LLVM 18.x recorded in setup.json
+    # Accept cached portable LLVM, or a validated system LLVM 18.x recorded in setup.json (non-portable only)
+    portable = is_portable_mode(base)
     llvm_ready = False
     setup_json_path = cache / 'setup.json'
     llvm_bin = cache / 'tools/llvm-18.1.8/bin'
     if all((llvm_bin / name).is_file() for name in LLVM_REQUIRED_BINS):
         llvm_ready = True
-    elif setup_json_path.is_file():
+    elif not portable and setup_json_path.is_file():
         try:
             recorded = read_json(setup_json_path).get('llvm_dir')
             if recorded:

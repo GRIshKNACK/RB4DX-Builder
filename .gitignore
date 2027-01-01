@@ -15,6 +15,8 @@ release-stage/
 release-artifacts/
 build-config.json
 .gui-settings.json
+settings.json
+.portable
 *.local.json
 __pycache__/
 *.py[cod]

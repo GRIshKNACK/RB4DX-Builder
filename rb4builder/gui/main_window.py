@@ -1,4 +1,4 @@
-"""Main window assembling the 4 streamlined tabs and collapsed-by-default log drawer."""
+"""Main window assembling the 5 streamlined tabs and collapsed-by-default log drawer."""
 from pathlib import Path
 import base64
 from PySide6.QtCore import QByteArray, QRect, Qt
@@ -9,8 +9,9 @@ from PySide6.QtWidgets import (
 from ..common import BUNDLE_ROOT, ROOT
 from . import GUI_VERSION
 from .byo import ByoToolsSetupCard
-from .settings import load_settings, save_settings
+from .settings import load_settings, resolve_settings_path, save_settings
 from .tab_dlc import DlcMergerTab
+from .tab_lan import LanSenderTab
 from .tab_merger import GameMergerTab
 from .tab_updater import UpdaterTab
 from .tab_utilities import UtilitiesTab
@@ -63,13 +64,16 @@ def load_trimmed_banner_pixmap(path=BANNER_PATH):
 class MainWindow(QMainWindow):
     def __init__(self, settings_path=None, app_root=None, *, dotnet_detector=None, setup_runner=None):
         super().__init__()
-        self._settings_path = settings_path
         self._app_root = Path(app_root) if app_root is not None else None
+        self._settings_path = (
+            Path(settings_path) if settings_path is not None
+            else (resolve_settings_path(self._app_root) if self._app_root is not None else None)
+        )
         self._dotnet_detector = dotnet_detector
         self._setup_runner = setup_runner
         self._active_workers = 0
-        self.settings = load_settings(settings_path) if settings_path else load_settings()
-        if self._app_root is not None and not (settings_path and Path(settings_path).is_file()):
+        self.settings = load_settings(self._settings_path) if self._settings_path else load_settings()
+        if self._app_root is not None and not (self._settings_path and Path(self._settings_path).is_file()):
             self.settings['last_packager'] = str(self._app_root / 'inputs/tools/orbis-pub-cmd.exe')
         self.setWindowTitle(f'RB4DX PKGDX  v{GUI_VERSION}')
         app_icon = load_app_icon()
@@ -118,10 +122,12 @@ class MainWindow(QMainWindow):
         self.updater_tab = UpdaterTab(self.settings, app_root=self._app_root)
         self.merger_tab = GameMergerTab(self.settings, app_root=self._app_root)
         self.dlc_tab = DlcMergerTab(self.settings)
+        self.lan_tab = LanSenderTab(self.settings, app_root=self._app_root)
         self.utilities_tab = UtilitiesTab(self.settings, app_root=self._app_root)
         self.tabs.addTab(self.updater_tab, 'RB4DX Updater')
         self.tabs.addTab(self.merger_tab, 'Game Merger')
         self.tabs.addTab(self.dlc_tab, 'DLC Merger')
+        self.tabs.addTab(self.lan_tab, 'LAN Sender')
         self.tabs.addTab(self.utilities_tab, 'Utilities')
         self.tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.tabs, 1)
@@ -159,6 +165,13 @@ class MainWindow(QMainWindow):
         self.dlc_tab.progress_changed.connect(self.log_drawer.set_progress)
         self.dlc_tab.busy_changed.connect(self._on_worker_busy_changed)
         self.dlc_tab.settings_changed.connect(self.persist_settings)
+
+        self.lan_tab.log_message.connect(self.log_drawer.append_log)
+        self.lan_tab.status_message.connect(self.log_drawer.status_label.setText)
+        self.lan_tab.error_message.connect(self.log_drawer.append_error)
+        self.lan_tab.progress_changed.connect(self.log_drawer.set_progress)
+        self.lan_tab.busy_changed.connect(self._on_worker_busy_changed)
+        self.lan_tab.settings_changed.connect(self.persist_settings)
 
         self.utilities_tab.log_message.connect(self.log_drawer.append_log)
         self.utilities_tab.error_message.connect(self.log_drawer.append_error)
@@ -203,12 +216,13 @@ class MainWindow(QMainWindow):
         """Refresh readiness & action buttons across all tabs without requiring an app restart."""
         if (self.updater_tab._worker is None and self.updater_tab._download_worker is None
                 and self.merger_tab._worker is None and self.merger_tab._nightly_worker is None
-                and self.dlc_tab._build_worker is None):
+                and self.dlc_tab._build_worker is None and self.lan_tab._ftp_worker is None):
             self._active_workers = 0
             self.log_drawer.stop_activity()
         self.updater_tab.refresh_readiness()
         self.merger_tab.refresh_readiness()
         self.dlc_tab.refresh_readiness()
+        self.lan_tab.refresh_readiness()
         self.utilities_tab.refresh_packager_availability()
 
     def _on_first_time_setup_completed(self):
@@ -234,7 +248,7 @@ class MainWindow(QMainWindow):
         self.persist_settings()
 
     def _on_tab_changed(self, index):
-        if index == 3:
+        if index == self.tabs.indexOf(self.utilities_tab):
             self.utilities_tab.refresh_workspace()
             self.utilities_tab.refresh_packager_availability()
 
@@ -254,6 +268,7 @@ class MainWindow(QMainWindow):
         updated.update(self.updater_tab.collect_settings())
         updated.update(self.merger_tab.collect_settings())
         updated.update(self.dlc_tab.collect_settings())
+        updated.update(self.lan_tab.collect_settings())
         updated.update(self.utilities_tab.collect_settings())
         updated['log_drawer_open'] = self.log_drawer.is_expanded()
         updated['window_geometry'] = base64.b64encode(bytes(self.saveGeometry())).decode('ascii')
@@ -263,5 +278,6 @@ class MainWindow(QMainWindow):
             save_settings(updated)
 
     def closeEvent(self, event):
+        self.lan_tab.shutdown_active_transfers()
         self.persist_settings()
         super().closeEvent(event)

@@ -3,7 +3,7 @@
 ; Never bundles orbis-pub-cmd.exe or CyB1K PS4-Fake-PKG-Tools-3.87.
 
 #ifndef AppVersion
-  #define AppVersion "0.3.0"
+  #define AppVersion "0.4.0"
 #endif
 #ifndef ReleaseVersion
   #define ReleaseVersion AppVersion
@@ -53,8 +53,8 @@ Name: "{app}\inputs\tools"; Flags: uninsneveruninstall
 Name: "{app}\dist"; Flags: uninsneveruninstall
 
 [Files]
-; Standalone PyInstaller onedir bundle (excludes inputs/ and dist/ so upgrades never overwrite user data)
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "inputs\*,dist\*"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Standalone PyInstaller onedir bundle (excludes inputs/, dist/, and .portable so installed copies share %LocalAppData%\RB4DX-PKGDX\cache)
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "inputs\*,dist\*,.portable"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\inputs\README.md"; DestDir: "{app}\inputs"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [Icons]

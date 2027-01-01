@@ -1,0 +1,518 @@
+"""Unit tests for v0.4.0 self-contained portable mode and LAN PKG Sender (FTP, HTTP Range, RPI)."""
+from pathlib import Path
+from unittest.mock import patch
+import ftplib
+import hashlib
+import http.client
+import importlib.util
+import io
+import json
+import os
+import shutil
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import zipfile
+
+from rb4builder import common, setup
+from rb4builder.gui import GUI_VERSION
+from rb4builder.gui.lan_sender import (
+    SingleFilePkgServer, TransferCancelledError, build_rpi_install_payload,
+    detect_local_lan_ip, find_latest_dist_pkg, normalize_remote_dir,
+    parse_byte_range, push_to_remote_package_installer, test_ftp_connection,
+    upload_pkg_via_ftp,
+)
+from rb4builder.gui.settings import load_settings, resolve_settings_path, save_settings
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class PortableModeIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='rb4dx-portable-test-'))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_portable_settings_path_and_non_portable_localappdata_isolation(self):
+        local_app_data = self.tmp / 'LocalAppData'
+        app_root = self.tmp / 'InstalledApp'
+        app_root.mkdir()
+
+        # Non-portable Windows without legacy .gui-settings.json -> %LocalAppData%/RB4DX-PKGDX/settings.json
+        non_portable_path = resolve_settings_path(
+            app_root,
+            env={'LOCALAPPDATA': str(local_app_data)},
+            platform_name='nt',
+        )
+        self.assertEqual(non_portable_path, local_app_data / 'RB4DX-PKGDX/settings.json')
+
+        # Portable via RB4DX_PORTABLE_CACHE=1 -> <app_root>/settings.json
+        env_portable_path = resolve_settings_path(
+            app_root,
+            env={'LOCALAPPDATA': str(local_app_data), 'RB4DX_PORTABLE_CACHE': '1'},
+            platform_name='nt',
+        )
+        self.assertEqual(env_portable_path, app_root / 'settings.json')
+
+        # Portable via .portable marker file -> <app_root>/settings.json + <app_root>/.cache
+        portable_root = self.tmp / 'PortableUSB'
+        portable_root.mkdir()
+        (portable_root / '.portable').write_text('portable\n', encoding='utf-8')
+        self.assertTrue(common.is_portable_mode(portable_root, env={'LOCALAPPDATA': str(local_app_data)}))
+        self.assertEqual(
+            resolve_settings_path(portable_root, env={'LOCALAPPDATA': str(local_app_data)}, platform_name='nt'),
+            portable_root / 'settings.json',
+        )
+        self.assertEqual(
+            common.resolve_cache_dir(portable_root, env={'LOCALAPPDATA': str(local_app_data)}, platform_name='nt'),
+            portable_root / '.cache',
+        )
+
+    def test_portable_mode_skips_host_system_llvm_reuse_and_caches_inside_app_root(self):
+        portable_root = self.tmp / 'PortableRoot'
+        portable_root.mkdir()
+        (portable_root / '.portable').write_text('portable\n', encoding='utf-8')
+
+        # Build a valid minimal LLVM ZIP payload
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, 'w') as zf:
+            for name in setup.LLVM_REQUIRED_BINS:
+                zf.writestr(f'bin/{name}', b'MZ')
+            zf.writestr('lib/clang/18/include/stddef.h', b'// stddef\n')
+        min_bytes = zip_buf.getvalue()
+        min_sha = hashlib.sha256(min_bytes).hexdigest()
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.headers = {'Content-Length': str(len(data))}
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        system_called = []
+
+        def fail_if_system_checked():
+            system_called.append(True)
+            return (self.tmp / 'HostSystemLLVM', {'clang': 'clang version 18.1.8', 'lld': 'LLD 18.1.8'})
+
+        cache_dir = common.resolve_cache_dir(portable_root, env={'LOCALAPPDATA': str(self.tmp / 'LAD')}, platform_name='nt')
+        with patch.object(setup, 'verify_llvm_native', return_value={'clang': 'clang version 18.1.8', 'lld': 'LLD 18.1.8'}):
+            res = setup.setup_llvm(
+                spec={'version': '18.1.8', 'url': 'https://example.invalid/up.tar.xz', 'sha256': 'a' * 64},
+                minimal_spec={'version': '18.1.8', 'url': 'https://example.invalid/min.zip', 'sha256': min_sha},
+                cache_dir=cache_dir,
+                allow_system_llvm=True,
+                app_root=portable_root,
+                system_detector=fail_if_system_checked,
+                opener=lambda _u: _FakeResp(min_bytes),
+            )
+        self.assertEqual(system_called, [])
+        self.assertEqual(res['source'], 'minimal-zip')
+        self.assertEqual(Path(res['llvm_dir']), portable_root / '.cache/tools/llvm-18.1.8')
+        self.assertTrue((portable_root / '.cache/tools/llvm-18.1.8/bin/clang.exe').is_file())
+
+    def test_release_workflow_and_packaging_v040_and_portable_marker_rules(self):
+        workflow_text = (REPO_ROOT / '.github/workflows/release-windows.yml').read_text(encoding='utf-8')
+        iss_text = (REPO_ROOT / 'packaging/installer.iss').read_text(encoding='utf-8')
+        spec_text = (REPO_ROOT / 'packaging/rb4dx-pkgdx.spec').read_text(encoding='utf-8')
+
+        # Portable ZIP includes .portable marker, while Inno Setup excludes .portable
+        self.assertIn('Join-Path $stage ".portable"', workflow_text)
+        self.assertIn("n.endswith('/.portable')", workflow_text)
+        self.assertIn('Remove-Item -Force $portableMarker', workflow_text)
+        self.assertIn('Excludes: "inputs\\*,dist\\*,.portable"', iss_text)
+
+        # Hidden imports for new LAN modules
+        self.assertIn("'rb4builder.gui.lan_sender'", spec_text)
+        self.assertIn("'rb4builder.gui.tab_lan'", spec_text)
+
+        # Version 0.4.0 consistency everywhere
+        self.assertEqual(GUI_VERSION, '0.4.0')
+        self.assertIn('#define AppVersion "0.4.0"', iss_text)
+        self.assertIn("$appVersion = '0.4.0'", workflow_text)
+        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_check', REPO_ROOT / 'packaging/version_info.py')
+        vi_mod = importlib.util.module_from_spec(vi_spec)
+        vi_spec.loader.exec_module(vi_mod)
+        with patch.dict(os.environ, {'APP_VERSION': ''}):
+            self.assertEqual(vi_mod.read_app_version(REPO_ROOT), '0.4.0')
+
+
+class LanHttpServerAndRpiTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='rb4dx-lan-http-test-'))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_range_header_parser_edge_cases(self):
+        self.assertEqual(parse_byte_range('bytes=0-9', 100), (0, 9))
+        self.assertEqual(parse_byte_range('bytes=90-999', 100), (90, 99))
+        self.assertEqual(parse_byte_range('bytes=50-', 100), (50, 99))
+        self.assertEqual(parse_byte_range('bytes=-16', 100), (84, 99))
+        self.assertEqual(parse_byte_range('bytes=-500', 100), (0, 99))
+        self.assertIsNone(parse_byte_range('bytes=100-', 100))
+        self.assertIsNone(parse_byte_range('bytes=50-10', 100))
+        self.assertIsNone(parse_byte_range('bytes=0-1, 2-3', 100))
+        self.assertIsNone(parse_byte_range('bytes=-0', 100))
+        self.assertIsNone(parse_byte_range('items=0-5', 100))
+        self.assertIsNone(parse_byte_range('bytes=0-0', 0))
+
+    def test_loopback_http_server_head_get_range_416_404_brackets_and_shutdown(self):
+        payload = bytes((i * 37) & 0xFF for i in range(4096))
+        pkg_name = 'Rock.Band.4_CUSA02084_v2.21_[5.05].pkg'
+        pkg_file = self.tmp / pkg_name
+        pkg_file.write_bytes(payload)
+        (self.tmp / 'secret.txt').write_text('DO NOT EXPOSE', encoding='utf-8')
+
+        server = SingleFilePkgServer(pkg_file, port=0, bind_host='127.0.0.1', chunk_size=64 * 1024)
+        port = server.start()
+        try:
+            self.assertTrue(server.is_running)
+            self.assertGreater(port, 0)
+            url = server.pkg_url('127.0.0.1')
+            self.assertIn('%5B5.05%5D', url)
+            quoted_path = urllib.parse.urlsplit(url).path
+
+            def _req(method, path, headers=None):
+                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                try:
+                    conn.request(method, path, headers=headers or {})
+                    resp = conn.getresponse()
+                    body = resp.read()
+                    return resp.status, dict(resp.getheaders()), body
+                finally:
+                    conn.close()
+
+            # 1. HEAD -> 200 OK, Accept-Ranges: bytes, exact Content-Length, empty body
+            st, hdrs, body = _req('HEAD', quoted_path)
+            self.assertEqual(st, 200)
+            self.assertEqual(hdrs.get('Accept-Ranges'), 'bytes')
+            self.assertEqual(hdrs.get('Content-Length'), str(len(payload)))
+            self.assertEqual(body, b'')
+
+            # 2. Full GET -> 200 OK and exact bytes
+            st, hdrs, body = _req('GET', quoted_path)
+            self.assertEqual(st, 200)
+            self.assertEqual(body, payload)
+
+            # 3. Partial GET (Range: bytes=100-299) -> 206 Partial Content
+            st, hdrs, body = _req('GET', quoted_path, {'Range': 'bytes=100-299'})
+            self.assertEqual(st, 206)
+            self.assertEqual(hdrs.get('Content-Range'), f'bytes 100-299/{len(payload)}')
+            self.assertEqual(hdrs.get('Content-Length'), '200')
+            self.assertEqual(body, payload[100:300])
+
+            # 4. Open-ended & suffix Range requests -> 206 Partial Content
+            st, hdrs, body = _req('GET', quoted_path, {'Range': 'bytes=4000-'})
+            self.assertEqual(st, 206)
+            self.assertEqual(body, payload[4000:])
+            st, hdrs, body = _req('GET', quoted_path, {'Range': 'bytes=-32'})
+            self.assertEqual(st, 206)
+            self.assertEqual(body, payload[-32:])
+
+            # 5. Unsatisfiable Range -> 416 Range Not Satisfiable
+            st, hdrs, body = _req('GET', quoted_path, {'Range': 'bytes=99999-'})
+            self.assertEqual(st, 416)
+            self.assertEqual(hdrs.get('Content-Range'), f'bytes */{len(payload)}')
+
+            # 6. Directory listing, other files, and traversal attempts -> strict 404
+            for bad_path in (
+                '/',
+                '/secret.txt',
+                '/other.pkg',
+                '/../secret.txt',
+                '/%2e%2e/secret.txt',
+                '/sub/' + quoted_path.lstrip('/'),
+            ):
+                st, _, _ = _req('GET', bad_path)
+                self.assertEqual(st, 404, f'Expected 404 for {bad_path}, got {st}')
+
+            stats = server.get_stats()
+            self.assertGreaterEqual(stats.requests, 6)
+            self.assertEqual(stats.bytes_served, len(payload) + 200 + 96 + 32)
+        finally:
+            server.stop()
+
+        self.assertFalse(server.is_running)
+        with self.assertRaises(OSError):
+            conn = http.client.HTTPConnection('127.0.0.1', port, timeout=1)
+            try:
+                conn.request('HEAD', '/')
+                conn.getresponse()
+            finally:
+                conn.close()
+
+    def test_rpi_payload_and_response_handling(self):
+        pkg_url = 'http://192.168.1.10:8088/Rock.Band.4_%5B5.05%5D.pkg'
+        self.assertEqual(
+            build_rpi_install_payload(pkg_url),
+            {'type': 'direct', 'packages': [pkg_url]},
+        )
+
+        captured = {}
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, data, status=200):
+                super().__init__(data)
+                self.status = status
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        def ok_opener(req):
+            captured['url'] = req.full_url
+            captured['method'] = req.get_method()
+            captured['content_type'] = req.get_header('Content-type')
+            captured['body'] = json.loads(req.data.decode('utf-8'))
+            return _FakeResp(json.dumps({'status': 'success', 'task_id': 42}).encode('utf-8'), 200)
+
+        res = push_to_remote_package_installer('192.168.1.50', pkg_url, rpi_port=12800, opener=ok_opener)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.task_id, '42')
+        self.assertEqual(captured['url'], 'http://192.168.1.50:12800/api/install')
+        self.assertEqual(captured['method'], 'POST')
+        self.assertEqual(captured['content_type'], 'application/json')
+        self.assertEqual(captured['body'], {'type': 'direct', 'packages': [pkg_url]})
+
+        # Console JSON fail response
+        fail_res = push_to_remote_package_installer(
+            '192.168.1.50',
+            pkg_url,
+            opener=lambda _r: _FakeResp(json.dumps({'status': 'fail', 'error': 'Already installed'}).encode('utf-8'), 200),
+        )
+        self.assertFalse(fail_res.ok)
+        self.assertIn('Already installed', fail_res.message)
+
+        # HTTP error (500)
+        http_err_res = push_to_remote_package_installer(
+            '192.168.1.50',
+            pkg_url,
+            opener=lambda r: (_ for _ in ()).throw(
+                urllib.error.HTTPError(r.full_url, 500, 'Internal Error', hdrs={}, fp=io.BytesIO(b'bad payload'))
+            ),
+        )
+        self.assertFalse(http_err_res.ok)
+        self.assertEqual(http_err_res.status_code, 500)
+        self.assertIn('bad payload', http_err_res.message)
+
+        # Network unreachable (URLError)
+        net_err_res = push_to_remote_package_installer(
+            '192.168.1.50',
+            pkg_url,
+            opener=lambda _r: (_ for _ in ()).throw(urllib.error.URLError('Connection refused')),
+        )
+        self.assertFalse(net_err_res.ok)
+        self.assertIn('Could not reach Remote Package Installer', net_err_res.message)
+
+
+class LanFtpAndGuiTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='rb4dx-lan-ftp-test-'))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_mocked_ftp_test_chunked_upload_progress_and_cancellation(self):
+        pkg_file = self.tmp / 'Game_Merged.pkg'
+        payload = b'A' * (300 * 1024)
+        pkg_file.write_bytes(payload)
+
+        state = {
+            'connected': None,
+            'login': None,
+            'pasv': None,
+            'mkd': [],
+            'cwd': [],
+            'stored_cmd': None,
+            'stored_bytes': bytearray(),
+            'closed': False,
+        }
+
+        class _FakeFtp:
+            def __init__(self):
+                self._dirs = {'/', '/data'}
+
+            def connect(self, host, port, timeout=None):
+                state['connected'] = (host, port)
+                return '220 GoldHEN FTP Ready'
+
+            def login(self, user, passwd):
+                state['login'] = (user, passwd)
+
+            def set_pasv(self, val):
+                state['pasv'] = val
+
+            def cwd(self, path):
+                state['cwd'].append(path)
+                if path not in self._dirs:
+                    raise ftplib.error_perm('550 Directory not found')
+
+            def mkd(self, path):
+                state['mkd'].append(path)
+                self._dirs.add(path)
+
+            def storbinary(self, cmd, fp, blocksize=8192, callback=None):
+                state['stored_cmd'] = cmd
+                while True:
+                    buf = fp.read(blocksize)
+                    if not buf:
+                        break
+                    state['stored_bytes'].extend(buf)
+                    if callback:
+                        callback(buf)
+
+            def quit(self):
+                state['closed'] = True
+
+            def close(self):
+                state['closed'] = True
+
+        # 1. Connection test reports welcome + missing remote dir cleanly
+        test_res = test_ftp_connection('192.168.1.99', 1337, remote_dir='/data/pkg/', ftp_cls=_FakeFtp)
+        self.assertTrue(test_res.ok)
+        self.assertEqual(state['connected'], ('192.168.1.99', 1337))
+        self.assertTrue(state['pasv'])
+        self.assertFalse(test_res.remote_dir_exists)
+        self.assertEqual(normalize_remote_dir('\\data\\pkg\\'), '/data/pkg')
+
+        # 2. Chunked passive upload creates /data/pkg, streams chunks, reports progress & speed
+        progress_events = []
+        telemetry_events = []
+        up_res = upload_pkg_via_ftp(
+            pkg_file,
+            '192.168.1.99',
+            2121,
+            remote_dir='/data/pkg/',
+            chunk_size=64 * 1024,
+            progress_cb=lambda c, t, m: progress_events.append((c, t, m)),
+            telemetry_cb=telemetry_events.append,
+            ftp_cls=_FakeFtp,
+        )
+        self.assertEqual(state['stored_cmd'], 'STOR Game_Merged.pkg')
+        self.assertEqual(bytes(state['stored_bytes']), payload)
+        self.assertIn('/data/pkg', state['mkd'])
+        self.assertEqual(up_res.bytes_sent, len(payload))
+        self.assertEqual(up_res.remote_path, '/data/pkg/Game_Merged.pkg')
+        self.assertGreaterEqual(len(telemetry_events), 1)
+        self.assertEqual(telemetry_events[-1].percent, 100)
+        self.assertTrue(any('MB/s' in m for _, _, m in progress_events))
+
+        # 3. Clean mid-upload cancellation closes socket and raises TransferCancelledError
+        state['stored_bytes'] = bytearray()
+        state['closed'] = False
+        chunks_seen = [0]
+
+        def cancel_after_first_chunk():
+            return chunks_seen[0] >= 1
+
+        class _CancelTrackingFtp(_FakeFtp):
+            def storbinary(self, cmd, fp, blocksize=8192, callback=None):
+                while True:
+                    buf = fp.read(blocksize)
+                    if not buf:
+                        break
+                    chunks_seen[0] += 1
+                    state['stored_bytes'].extend(buf)
+                    if callback:
+                        callback(buf)
+
+        with self.assertRaises(TransferCancelledError):
+            upload_pkg_via_ftp(
+                pkg_file,
+                '192.168.1.99',
+                2121,
+                chunk_size=64 * 1024,
+                cancel_check=cancel_after_first_chunk,
+                ftp_cls=_CancelTrackingFtp,
+            )
+        self.assertTrue(state['closed'])
+        self.assertLess(len(state['stored_bytes']), len(payload))
+
+    def test_lan_sender_tab_settings_no_password_persistence_latest_build_and_close_cleanup(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from rb4builder.gui.main_window import MainWindow
+
+        # Portable app root with .portable marker -> saves to <portable_root>/settings.json
+        portable_root = self.tmp / 'PortableApp'
+        (portable_root / 'dist/run1').mkdir(parents=True)
+        (portable_root / 'dist/run2').mkdir(parents=True)
+        (portable_root / '.portable').write_text('portable\n', encoding='utf-8')
+
+        older_pkg = portable_root / 'dist/run1/older.pkg'
+        older_pkg.write_bytes(b'\x7fCNT' + b'\x00' * 1024)
+        os.utime(older_pkg, (1700000000, 1700000000))
+        newer_pkg = portable_root / 'dist/run2/newest_game.pkg'
+        newer_pkg.write_bytes(b'\x7fCNT' + b'\x00' * 2048)
+        os.utime(newer_pkg, (1800000000, 1800000000))
+
+        self.assertEqual(find_latest_dist_pkg(portable_root), newer_pkg)
+        self.assertTrue(bool(detect_local_lan_ip('127.0.0.1')))
+
+        # Confirm save_settings strips password keys even if passed explicitly
+        guard_cfg = self.tmp / 'guard-settings.json'
+        save_settings({'lan_console_ip': '192.168.1.44', 'lan_ftp_password': 'top-secret-password'}, path=guard_cfg)
+        raw_text = guard_cfg.read_text(encoding='utf-8')
+        self.assertNotIn('top-secret-password', raw_text)
+        self.assertNotIn('lan_ftp_password', raw_text)
+
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow(app_root=portable_root, dotnet_detector=lambda: '8.0.404')
+        try:
+            # 5 tabs in exact order: Updater, Game Merger, DLC Merger, LAN Sender, Utilities
+            self.assertEqual(win.tabs.count(), 5)
+            tab_titles = [win.tabs.tabText(i) for i in range(win.tabs.count())]
+            self.assertEqual(tab_titles, ['RB4DX Updater', 'Game Merger', 'DLC Merger', 'LAN Sender', 'Utilities'])
+
+            lan = win.lan_tab
+            lan.console_ip_edit.setText('192.168.1.88')
+            lan.port_1337_btn.click()
+            self.assertEqual(lan.ftp_port_spin.value(), 1337)
+            lan.port_2121_btn.click()
+            self.assertEqual(lan.ftp_port_spin.value(), 2121)
+            lan.ftp_dir_edit.setText('/data/pkg/')
+            lan.ftp_pass_edit.setText('never-save-this-pw')
+            lan.http_port_spin.setValue(0 if lan.http_port_spin.minimum() == 0 else 18088)
+            lan.rpi_port_spin.setValue(12801)
+
+            # Load Latest Build grabs newest_game.pkg
+            loaded = lan.load_latest_build()
+            self.assertEqual(loaded, newer_pkg)
+            self.assertEqual(lan.selected_pkg_path, newer_pkg.resolve())
+
+            # Start HTTP server bound to loopback, then close MainWindow -> MUST stop server cleanly
+            lan.start_http_server(bind_host='127.0.0.1')
+            srv = lan._http_server
+            self.assertIsNotNone(srv)
+            self.assertTrue(srv.is_running)
+
+            win.close()
+            app.processEvents()
+            self.assertFalse(srv.is_running)
+            self.assertIsNone(lan._http_server)
+
+            # Settings saved inside <portable_root>/settings.json with LAN fields and ZERO password
+            portable_settings = portable_root / 'settings.json'
+            self.assertTrue(portable_settings.is_file())
+            saved_raw = portable_settings.read_text(encoding='utf-8')
+            self.assertNotIn('never-save-this-pw', saved_raw)
+            reloaded = load_settings(portable_settings)
+            self.assertEqual(reloaded['lan_console_ip'], '192.168.1.88')
+            self.assertEqual(reloaded['lan_ftp_port'], 2121)
+            self.assertEqual(reloaded['lan_ftp_dir'], '/data/pkg/')
+            self.assertEqual(reloaded['lan_http_port'], 18088)
+            self.assertEqual(reloaded['lan_rpi_port'], 12801)
+        finally:
+            if win.lan_tab._http_server is not None:
+                win.lan_tab.stop_http_server()
+            app.processEvents()
+
+
+if __name__ == '__main__':
+    unittest.main()

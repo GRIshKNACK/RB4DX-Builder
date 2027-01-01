@@ -17,6 +17,14 @@ def resolve_roots():
     return repo_root, repo_root
 
 
+def is_portable_mode(app_root=None, *, env=None):
+    """Return True when portable mode is enabled via RB4DX_PORTABLE_CACHE or a .portable marker file."""
+    base = Path(app_root) if app_root is not None else ROOT
+    environ = env if env is not None else os.environ
+    portable_env = str(environ.get('RB4DX_PORTABLE_CACHE', '')).strip().lower()
+    return portable_env in {'1', 'true', 'yes', 'on'} or (base / '.portable').exists()
+
+
 def resolve_cache_dir(app_root=None, *, env=None, platform_name=None):
     """Resolve the persistent native toolchain cache directory.
 
@@ -30,8 +38,7 @@ def resolve_cache_dir(app_root=None, *, env=None, platform_name=None):
     environ = env if env is not None else os.environ
     plat = platform_name if platform_name is not None else os.name
 
-    portable_env = str(environ.get('RB4DX_PORTABLE_CACHE', '')).strip().lower()
-    if portable_env in {'1', 'true', 'yes', 'on'} or (base / '.portable').exists():
+    if is_portable_mode(base, env=environ):
         return base / '.cache'
 
     local_tools = base / '.cache/tools'
@@ -65,16 +72,22 @@ OO_SDK_DIR = CACHE_DIR / 'oo-sdk'
 OO_SDK_WIN_BIN_DIR = OO_SDK_DIR / 'bin/windows'
 
 
-def active_llvm_dir(cache_dir=None):
-    """Return the active LLVM root (supporting reused system LLVM 18.x recorded in setup.json)."""
+def active_llvm_dir(cache_dir=None, *, app_root=None, env=None):
+    """Return the active LLVM root (supporting reused system LLVM 18.x recorded in setup.json when non-portable)."""
     cdir = Path(cache_dir) if cache_dir is not None else CACHE_DIR
+    portable = is_portable_mode(app_root, env=env)
     setup_json = cdir / 'setup.json'
     if setup_json.is_file():
         try:
             recorded = read_json(setup_json).get('llvm_dir')
             if recorded:
                 candidate = Path(recorded)
-                if (candidate / 'bin/clang.exe').is_file() and (candidate / 'bin/ld.lld.exe').is_file():
+                if portable:
+                    try:
+                        candidate.resolve().relative_to(cdir.resolve())
+                    except ValueError:
+                        candidate = None
+                if candidate is not None and (candidate / 'bin/clang.exe').is_file() and (candidate / 'bin/ld.lld.exe').is_file():
                     return candidate
         except Exception:
             pass

@@ -1229,7 +1229,7 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         self.assertIn('{autodesktop}', iss_text)
         self.assertIn('{autoprograms}', iss_text)
         self.assertIn('uninsneveruninstall', iss_text)
-        self.assertIn(r'Excludes: "inputs\*,dist\*"', iss_text)
+        self.assertIn(r'Excludes: "inputs\*,dist\*,.portable"', iss_text)
 
         wf_text = (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8')
         self.assertIn('packaging/rb4dx-pkgdx.spec', wf_text)
@@ -1584,10 +1584,10 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parents[1]
 
-        # 1. Version bump check (0.3.0)
-        self.assertEqual(GUI_VERSION, '0.3.0')
+        # 1. Version bump check (0.4.0)
+        self.assertEqual(GUI_VERSION, '0.4.0')
         iss_text = (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8')
-        self.assertIn('#define AppVersion "0.3.0"', iss_text)
+        self.assertIn('#define AppVersion "0.4.0"', iss_text)
 
         # 2. Username / home-path scrubbing + build-report summary + 100-line tail in Copy Diagnostics
         dirty = (
@@ -1916,15 +1916,15 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parents[1]
 
-        # 1. Version 0.3.0 consistency across GUI, version_info, Inno Setup, and workflow
-        self.assertEqual(GUI_VERSION, '0.3.0')
-        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_030', repo_root / 'packaging/version_info.py')
+        # 1. Version 0.4.0 consistency across GUI, version_info, Inno Setup, and workflow
+        self.assertEqual(GUI_VERSION, '0.4.0')
+        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_040', repo_root / 'packaging/version_info.py')
         vi_helper = importlib.util.module_from_spec(vi_spec)
         vi_spec.loader.exec_module(vi_helper)
         with os.environ.get('APP_VERSION') and patch.dict(os.environ, {'APP_VERSION': ''}) or patch.dict(os.environ, {}, clear=False):
-            self.assertEqual(vi_helper.read_app_version(repo_root), '0.3.0')
-        self.assertIn('#define AppVersion "0.3.0"', (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8'))
-        self.assertIn("$appVersion = '0.3.0'", (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8'))
+            self.assertEqual(vi_helper.read_app_version(repo_root), '0.4.0')
+        self.assertIn('#define AppVersion "0.4.0"', (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8'))
+        self.assertIn("$appVersion = '0.4.0'", (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8'))
 
         # 2. Content ID auto-increment helper (default, custom prefix, rollover, no-digits)
         cid_0001 = 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'

@@ -16,7 +16,7 @@ import zipfile
 from .common import (
     BUNDLE_ROOT, CACHE_DIR, CLANG_EXE, LLD_EXE, LLVM_DIR, LLVM_VERSION, LOCK, OO_SDK_DIR, OO_SDK_WIN_BIN_DIR,
     PKGTOOL_DIR, PKGTOOL_EXE, ROOT,
-    llvm_tool_path, pkgtool_command, read_json, run, sha256, write_json,
+    is_portable_mode, llvm_tool_path, pkgtool_command, read_json, run, sha256, write_json,
 )
 
 DOTNET_INSTALL_HINT = (
@@ -309,13 +309,16 @@ def setup_llvm(
     cache_dir=None,
     destination=None,
     allow_system_llvm=False,
+    portable_mode=None,
+    app_root=None,
+    env=None,
     system_detector=None,
     opener=None,
     use_native_tar=True,
 ):
     """3-Tier LLVM 18.1.8 setup:
       0. Reuse already-populated cached destination when marker SHA-256 and required bins match.
-      1. (When allow_system_llvm=True) Reuse pre-installed system LLVM 18.x (Program Files or PATH).
+      1. (When allow_system_llvm=True and NOT portable_mode) Reuse pre-installed system LLVM 18.x (Program Files or PATH).
       2. Download & verify pre-trimmed minimal .zip into atomic staging dir.
       3. Automatic fallback to official upstream .tar.xz with fast selective extraction.
     """
@@ -325,6 +328,9 @@ def setup_llvm(
     version = spec.get('version', LLVM_VERSION)
     dest = Path(destination) if destination is not None else (cache / f'tools/llvm-{version}')
     marker = dest / '.source-sha256'
+    if portable_mode is None and (app_root is not None or env is not None):
+        portable_mode = is_portable_mode(app_root, env=env)
+    portable = bool(portable_mode)
 
     valid_markers = {str(spec.get('sha256') or '').strip().lower()}
     if isinstance(minimal_spec, dict) and _is_valid_sha256(minimal_spec.get('sha256')):
@@ -337,8 +343,10 @@ def setup_llvm(
         versions = verify_llvm_native(dest)
         return {**versions, 'llvm_dir': str(dest), 'source': 'cached'}
 
-    # Tier 1: System LLVM 18.x reuse
-    if allow_system_llvm:
+    # Tier 1: System LLVM 18.x reuse (skipped in portable mode so the folder stays 100% self-contained)
+    if allow_system_llvm and portable:
+        _log('[LLVM] Portable mode active — skipping host system LLVM reuse to keep toolchain self-contained.')
+    elif allow_system_llvm:
         detector = system_detector or detect_system_llvm_18
         detected = detector()
         if detected is not None:
@@ -593,6 +601,7 @@ def install():
             raise RuntimeError('Modified dependency file content does not match expected SHA256: ' + name)
     shutil.copyfile(BUNDLE_ROOT / 'patches/PkgTool.Local.csproj', library / 'PkgTool.Local.csproj')
 
+    portable = is_portable_mode(ROOT)
     _log('Preparing OpenOrbis SDK and Windows LLVM 18.1.8 concurrently...')
     with ThreadPoolExecutor(max_workers=2) as pool:
         sysroot_future = pool.submit(sysroot, lock['sysroot'], cache_dir=CACHE_DIR)
@@ -602,7 +611,8 @@ def install():
             minimal_spec=lock.get('llvm_minimal_windows'),
             cache_dir=CACHE_DIR,
             destination=LLVM_DIR,
-            allow_system_llvm=True,
+            allow_system_llvm=not portable,
+            portable_mode=portable,
         )
         oo_sdk = sysroot_future.result()
         llvm_info = llvm_future.result()

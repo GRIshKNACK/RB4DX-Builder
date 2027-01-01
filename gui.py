@@ -12,7 +12,7 @@ def main(argv=None):
     parser.add_argument(
         '--smoke-test',
         action='store_true',
-        help='Instantiate the full GUI window, verify all 4 tabs and widgets, and exit immediately.',
+        help='Instantiate the full GUI window, verify all 5 tabs and widgets, and exit immediately.',
     )
     args = parser.parse_args(argv)
 
@@ -29,11 +29,11 @@ def main(argv=None):
         app.setWindowIcon(icon)
     window = MainWindow()
     if args.smoke_test:
-        assert window.tabs.count() == 4, f'Expected 4 tabs, got {window.tabs.count()}'
+        assert window.tabs.count() == 5, f'Expected 5 tabs, got {window.tabs.count()}'
         window.show()
         app.processEvents()
         window.close()
-        print('GUI smoke test OK: MainWindow and all 4 tabs initialized cleanly.')
+        print('GUI smoke test OK: MainWindow and all 5 tabs initialized cleanly.')
         return 0
     window.show()
     return app.exec()

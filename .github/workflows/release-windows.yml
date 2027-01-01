@@ -65,7 +65,7 @@ jobs:
           }
           $appVersion = $version.TrimStart('v')
           if ($appVersion -notmatch '^\d+\.\d+\.\d+') {
-            $appVersion = '0.3.0'
+            $appVersion = '0.4.0'
           }
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "APP_VERSION=$appVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -105,10 +105,26 @@ jobs:
             throw "Frozen rb4dx-cli.exe --help failed with exit code $LASTEXITCODE"
           }
 
+          # Mark portable ZIP build as self-contained (settings.json + .cache/tools stay inside extracted folder)
+          $portableMarker = Join-Path $stage ".portable"
+          "RB4DX PKGDX portable mode: settings.json and .cache/tools stay inside this folder." | Set-Content -Path $portableMarker -Encoding ascii
+
           New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
           $zipPath = Join-Path $PWD "release-artifacts\RB4DX-PKGDX-$version-win-x64.zip"
           if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
           Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+
+          # Verify .portable marker is packaged inside the portable ZIP
+          python -c "import sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); assert any(n.endswith('/.portable') for n in z.namelist()), 'Missing .portable in portable ZIP'" $zipPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "Portable ZIP is missing required .portable marker file."
+          }
+
+          # Remove .portable from the Inno Setup input so installed copies share %LocalAppData%\RB4DX-PKGDX\cache
+          Remove-Item -Force $portableMarker
+          if (Test-Path $portableMarker) {
+            throw "Failed to exclude .portable marker from Inno Setup staging directory."
+          }
 
       - name: Build Inno Setup per-user Windows installer
         shell: pwsh
@@ -118,6 +134,8 @@ jobs:
           $appVersion = $env:APP_VERSION
           $stage = Join-Path $PWD "release-stage\RB4DX-PKGDX-$version-win-x64"
           $outDir = Join-Path $PWD "release-artifacts"
+          $portableMarker = Join-Path $stage ".portable"
+          if (Test-Path $portableMarker) { Remove-Item -Force $portableMarker }
 
           $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
           if (-not $iscc) {

@@ -12,7 +12,7 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
-from ..common import PKGTOOL_EXE, ROOT, environment, pkgtool_command, profile, read_json, sha256, write_json
+from ..common import BUNDLE_ROOT, PKGTOOL_EXE, ROOT, environment, pkgtool_command, profile, read_json, sha256, write_json
 from ..inputs import inspect_bundle, read_pkg_sfo, stage_assets
 from ..pipeline import format_pkgtool_error
 from .inspector import can_safely_replace_in_place, classify_game_pkgs
@@ -102,7 +102,10 @@ def atomic_replace_pkg_after_verify(verified_pkg, target_pkg, pkg_info):
 
 
 def _load_core_module(name, rel_path):
-    spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
+    path = BUNDLE_ROOT / rel_path
+    if not path.is_file():
+        path = ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -159,11 +162,14 @@ def build_cli_command(*, mode, pair, deluxe_path, packager_path,
                       standalone_app=None, allow_sfo_mismatch=False,
                       keep_redundant_files=False):
     """Construct the exact builder.py CLI invocation for verified RB4DX modes."""
-    cmd = [
-        sys.executable, str(ROOT / 'builder.py'), 'build',
+    if getattr(sys, 'frozen', False):
+        cmd = [str(ROOT / 'rb4dx-cli.exe'), 'build']
+    else:
+        cmd = [sys.executable, str(ROOT / 'builder.py'), 'build']
+    cmd.extend([
         '--deluxe', str(deluxe_path),
         '--packager', str(packager_path),
-    ]
+    ])
     if allow_unverified_output:
         cmd.append('--allow-unverified-output-eboot')
 

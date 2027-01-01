@@ -1,6 +1,7 @@
 """Command-line entry point; build locally, never deploy to a console."""
 import argparse
 import json
+import runpy
 import sys
 import tarfile
 import zipfile
@@ -8,6 +9,12 @@ from rb4builder.common import ROOT
 
 
 def main(argv=None):
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if len(raw_args) >= 2 and raw_args[0] == '--run-script':
+        script_path = raw_args[1]
+        sys.argv = [script_path, *raw_args[2:]]
+        runpy.run_path(script_path, run_name='__main__')
+        return
     parser = argparse.ArgumentParser(description='Build a static Rock Band 4 Deluxe PKG locally using your own files.')
     parser.add_argument('command', choices=('setup', 'check', 'build'))
     parser.add_argument('--base', help='US base 01.00 PKG (required for default pkg_ps4_patch mode)')

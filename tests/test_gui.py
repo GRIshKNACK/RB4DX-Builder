@@ -1104,6 +1104,127 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         stage_src = (repo_root / 'core/static/stage_package.py').read_text(encoding='utf-8')
         self.assertEqual(stage_src.count('creationflags=creation'), 2)
 
+    def test_frozen_path_resolution_byo_setup_card_and_packaging_specs(self):
+        import os
+        import sys
+        import zipfile
+        from unittest.mock import patch
+        from rb4builder import common as common_mod
+        from rb4builder.gui import universal as universal_mod
+        from rb4builder.gui.byo import (
+            CYB1K_RELEASES_URL, ByoToolsSetupCard, import_packager_into_tools, is_packager_installed,
+        )
+        from rb4builder.gui.main_window import MainWindow
+
+        repo_root = Path(__file__).resolve().parents[1]
+
+        # 1. Frozen vs unfrozen path resolution in rb4builder/common.py
+        unfrozen_root, unfrozen_bundle = common_mod.resolve_roots()
+        self.assertEqual(unfrozen_root, repo_root)
+        self.assertEqual(unfrozen_bundle, repo_root)
+
+        fake_app_dir = self.tmp / 'installed-app'
+        fake_meipass = fake_app_dir / '_internal'
+        fake_meipass.mkdir(parents=True)
+        fake_exe = fake_app_dir / 'RB4DX-PKGDX.exe'
+        fake_exe.write_bytes(b'MZ')
+        with patch.object(sys, 'frozen', True, create=True), \
+             patch.object(sys, '_MEIPASS', str(fake_meipass), create=True), \
+             patch.object(sys, 'executable', str(fake_exe)):
+            f_root, f_bundle = common_mod.resolve_roots()
+            self.assertEqual(f_root, fake_app_dir.resolve())
+            self.assertEqual(f_bundle, fake_meipass.resolve())
+
+            # Frozen build_cli_command uses rb4dx-cli.exe instead of python builder.py
+            cid = 'UP8802-CUSA02084_00-ROCKBAND4PS40000'
+            standalone = inspect_pkg_file(_write_fake_pkg(
+                self.tmp / 'rb4_merged.pkg', cid,
+                {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '02.21'},
+            ))
+            dx_dir = self.tmp / 'dx_frozen'
+            (dx_dir / 'ps4/dx').mkdir(parents=True)
+            (dx_dir / 'ps4/dx/test.dta').write_text('ok', encoding='utf-8')
+            pair = classify_game_pkgs([standalone])
+            with patch.object(universal_mod, 'ROOT', fake_app_dir):
+                frozen_cmd = build_cli_command(
+                    mode='rb4dx_standalone', pair=pair, deluxe_path=dx_dir,
+                    packager_path=fake_app_dir / 'inputs/tools/orbis-pub-cmd.exe',
+                )
+            self.assertEqual(frozen_cmd[0], str(fake_app_dir / 'rb4dx-cli.exe'))
+            self.assertEqual(frozen_cmd[1], 'build')
+
+        # 2. First-run BYO Setup Card visibility & local import (.exe with siblings + .zip archive)
+        app_root = self.tmp / 'byo-app'
+        app_root.mkdir()
+        self.assertFalse(is_packager_installed(root=app_root))
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        settings_file = self.tmp / 'byo-settings.json'
+        win = MainWindow(settings_path=settings_file, app_root=app_root)
+        try:
+            self.assertFalse(win.byo_card.isHidden())
+            self.assertIn(CYB1K_RELEASES_URL, win.byo_card.download_link.text())
+            self.assertEqual(win.byo_card.open_folder_btn.text(), 'Open Tools Folder')
+            self.assertIn('inputs/tools/', win.byo_card.import_btn.text())
+
+            # Import from a local folder containing orbis-pub-cmd.exe + sibling DLL + ext/
+            src_tools = self.tmp / 'user-fpkg-387'
+            (src_tools / 'ext').mkdir(parents=True)
+            (src_tools / 'orbis-pub-cmd.exe').write_bytes(b'MZ-FAKE-PACKAGER')
+            (src_tools / 'helper.dll').write_bytes(b'DLL')
+            (src_tools / 'ext/sub.bin').write_bytes(b'EXT')
+
+            installed, _ = import_packager_into_tools(src_tools / 'orbis-pub-cmd.exe', root=app_root)
+            self.assertEqual(installed, app_root / 'inputs/tools/orbis-pub-cmd.exe')
+            self.assertTrue((app_root / 'inputs/tools/helper.dll').is_file())
+            self.assertTrue((app_root / 'inputs/tools/ext/sub.bin').is_file())
+            self.assertTrue(is_packager_installed(root=app_root))
+
+            win._on_byo_packager_imported(str(installed))
+            self.assertTrue(win.byo_card.isHidden())
+            self.assertEqual(win.updater_tab.packager_edit.text(), str(installed))
+
+            # Also test importing from a ZIP archive into a clean app root
+            app_root_zip = self.tmp / 'byo-app-zip'
+            app_root_zip.mkdir()
+            zip_src = self.tmp / 'PS4-Fake-PKG-Tools-3.87.zip'
+            with zipfile.ZipFile(zip_src, 'w') as zf:
+                zf.writestr('FakePKG/orbis-pub-cmd.exe', b'MZ-ZIP-PACKAGER')
+                zf.writestr('FakePKG/lib.dll', b'LIB')
+                zf.writestr('FakePKG/ext/data.bin', b'DATA')
+            installed_zip, _ = import_packager_into_tools(zip_src, root=app_root_zip)
+            self.assertEqual(installed_zip, app_root_zip / 'inputs/tools/orbis-pub-cmd.exe')
+            self.assertTrue((app_root_zip / 'inputs/tools/lib.dll').is_file())
+            self.assertTrue((app_root_zip / 'inputs/tools/ext/data.bin').is_file())
+        finally:
+            win.close()
+            app.processEvents()
+
+        # 3. Verify packaging spec, Inno Setup script, and GitHub Actions workflow invariants
+        spec_text = (repo_root / 'packaging/rb4dx-pkgdx.spec').read_text(encoding='utf-8')
+        for expected in ('RB4DX-PKGDX', 'rb4dx-cli', 'core', 'patches', 'dependencies.lock.json'):
+            self.assertIn(expected, spec_text)
+        self.assertNotIn('orbis-pub-cmd.exe', spec_text)
+
+        iss_text = (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8')
+        self.assertIn('PrivilegesRequired=lowest', iss_text)
+        self.assertIn(r'{localappdata}\Programs\RB4DX-PKGDX', iss_text)
+        self.assertIn('{autodesktop}', iss_text)
+        self.assertIn('{autoprograms}', iss_text)
+        self.assertIn('uninsneveruninstall', iss_text)
+        self.assertIn(r'Excludes: "inputs\*,dist\*"', iss_text)
+
+        wf_text = (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8')
+        self.assertIn('packaging/rb4dx-pkgdx.spec', wf_text)
+        self.assertIn('packaging\\installer.iss', wf_text)
+        self.assertIn('RB4DX-PKGDX-$version-win-x64.zip', wf_text)
+        self.assertIn('RB4DX-PKGDX-$version-Setup.exe', wf_text)
+        self.assertIn('SHA256SUMS.txt', wf_text)
+        self.assertIn('python -m unittest discover -s tests -v', wf_text)
+        self.assertIn('python gui.py --smoke-test', wf_text)
+
 
 if __name__ == '__main__':
     unittest.main()

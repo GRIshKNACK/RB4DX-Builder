@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Version label for the standalone archive (defaults to git ref name)'
+        description: 'Version label for the standalone archive and installer (defaults to git ref name)'
         required: false
         default: ''
 
@@ -52,7 +52,7 @@ jobs:
         run: |
           python gui.py --smoke-test
 
-      - name: Build standalone Windows bundle with PyInstaller
+      - name: Build standalone PyInstaller onedir bundle and portable ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -63,48 +63,120 @@ jobs:
           } else {
             "dev-${{ github.sha }}".Substring(0, 11)
           }
+          $appVersion = $version.TrimStart('v')
+          if ($appVersion -notmatch '^\d+\.\d+\.\d+') {
+            $appVersion = '0.2.0'
+          }
           "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "APP_VERSION=$appVersion" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-          pyinstaller --noconfirm --clean --onedir --windowed `
-            --name RB4DX-PKGDX `
-            --add-data "core;core" `
-            --add-data "patches;patches" `
-            --add-data "profiles;profiles" `
-            --add-data "docs/images;docs/images" `
-            --add-data "dependencies.lock.json;." `
-            --add-data "global.json;." `
-            --add-data "LICENSE;." `
-            --add-data "THIRD_PARTY_NOTICES.md;." `
-            gui.py
-
-          pyinstaller --noconfirm --clean --onedir --console `
-            --name rb4dx-cli `
-            builder.py
+          pyinstaller --noconfirm --clean packaging/rb4dx-pkgdx.spec
 
           $stage = Join-Path $PWD "release-stage\RB4DX-PKGDX-$version-win-x64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item -Recurse -Force "dist\RB4DX-PKGDX\*" $stage
-          Copy-Item -Force "dist\rb4dx-cli\rb4dx-cli.exe" $stage
+
           foreach ($f in @("README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "dependencies.lock.json", "global.json")) {
             if (Test-Path $f) { Copy-Item -Force $f $stage }
           }
-          New-Item -ItemType Directory -Force -Path (Join-Path $stage "inputs") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "inputs\tools") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "dist") | Out-Null
           if (Test-Path "inputs\README.md") {
             Copy-Item -Force "inputs\README.md" (Join-Path $stage "inputs\README.md")
           }
 
+          # Safety guard: NEVER ship orbis-pub-cmd.exe or game PKG dumps
+          $forbidden = Get-ChildItem -Path $stage -Recurse -File | Where-Object {
+            $_.Name -ieq 'orbis-pub-cmd.exe' -or $_.Extension -ieq '.pkg'
+          }
+          if ($forbidden) {
+            throw "Forbidden files detected in release staging: $($forbidden.FullName -join ', ')"
+          }
+
+          # Smoke-test the frozen RB4DX-PKGDX.exe (GUI) and rb4dx-cli.exe (CLI)
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $guiProc = Start-Process -FilePath (Join-Path $stage "RB4DX-PKGDX.exe") -ArgumentList "--smoke-test" -Wait -PassThru -NoNewWindow
+          if ($guiProc.ExitCode -ne 0) {
+            throw "Frozen RB4DX-PKGDX.exe --smoke-test failed with exit code $($guiProc.ExitCode)"
+          }
+          & (Join-Path $stage "rb4dx-cli.exe") --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Frozen rb4dx-cli.exe --help failed with exit code $LASTEXITCODE"
+          }
+
           New-Item -ItemType Directory -Force -Path "release-artifacts" | Out-Null
           $zipPath = Join-Path $PWD "release-artifacts\RB4DX-PKGDX-$version-win-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
           Compress-Archive -Path $stage -DestinationPath $zipPath -Force
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  RB4DX-PKGDX-$version-win-x64.zip" | Set-Content -Path (Join-Path $PWD "release-artifacts\SHA256SUMS.txt") -Encoding ascii
 
-      - name: Upload standalone Windows artifact
+      - name: Build Inno Setup per-user Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:RELEASE_VERSION
+          $appVersion = $env:APP_VERSION
+          $stage = Join-Path $PWD "release-stage\RB4DX-PKGDX-$version-win-x64"
+          $outDir = Join-Path $PWD "release-artifacts"
+
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if (-not $iscc) {
+            $defaultIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultIscc) {
+              $iscc = $defaultIscc
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) not found."
+          }
+
+          & $iscc `
+            "/DAppVersion=$appVersion" `
+            "/DReleaseVersion=$version" `
+            "/DSourceDir=$stage" `
+            "/DOutputDir=$outDir" `
+            "packaging\installer.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+          $setupExe = Join-Path $outDir "RB4DX-PKGDX-$version-Setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Expected installer not found at $setupExe"
+          }
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:RELEASE_VERSION
+          $outDir = Join-Path $PWD "release-artifacts"
+          $assets = @(
+            "RB4DX-PKGDX-$version-win-x64.zip",
+            "RB4DX-PKGDX-$version-Setup.exe"
+          )
+          $lines = foreach ($name in $assets) {
+            $path = Join-Path $outDir $name
+            if (-not (Test-Path $path)) {
+              throw "Missing release asset for checksum: $path"
+            }
+            $hash = (Get-FileHash -Path $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $name"
+          }
+          $lines | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Upload standalone Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: RB4DX-PKGDX-${{ env.RELEASE_VERSION }}-win-x64
           path: |
             release-artifacts/*.zip
+            release-artifacts/*-Setup.exe
             release-artifacts/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -114,5 +186,6 @@ jobs:
         with:
           files: |
             release-artifacts/*.zip
+            release-artifacts/*-Setup.exe
             release-artifacts/SHA256SUMS.txt
           generate_release_notes: true

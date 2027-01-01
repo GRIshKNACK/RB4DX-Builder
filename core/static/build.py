@@ -27,8 +27,10 @@ FORBIDDEN_SECTIONS={'.got','.got.plt','.plt','.data.rel.ro','.rela.dyn','.rel.dy
 
 def run_compile(label):
     creation=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0
-    subprocess.run([sys.executable,str(ROOT/'static/compile.py'),label],
-                   cwd=str(ROOT),check=True,creationflags=creation)
+    cmd=([sys.executable,'--run-script',str(ROOT/'static/compile.py'),label]
+         if getattr(sys,'frozen',False) else
+         [sys.executable,str(ROOT/'static/compile.py'),label])
+    subprocess.run(cmd,cwd=str(ROOT),check=True,creationflags=creation)
 
 def replace_exact(text,old,new):
     assert text.count(old)==1,(old,text.count(old))

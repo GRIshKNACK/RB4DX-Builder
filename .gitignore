@@ -10,6 +10,9 @@ tools/**
 .work/
 .venv/
 dist/
+build/
+release-stage/
+release-artifacts/
 build-config.json
 .gui-settings.json
 *.local.json
@@ -25,8 +28,11 @@ __pycache__/
 *.zip
 *.7z
 *.tar.gz
+*.tar.xz
 *.log
 core/static/verification/fs_under_test.c
 core/static/verification/check_fs
+core/static/verification/check_fs.obj
+core/static/verification/check_fs.dll
 core/static/verification/output.txt
 core/static/fs-verification.json

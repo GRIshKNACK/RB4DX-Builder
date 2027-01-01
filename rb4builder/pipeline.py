@@ -6,7 +6,7 @@ import shutil
 import sys
 import uuid
 from .common import (
-    CLANG_EXE, LLD_EXE, LLVM_DIR, LOCK, OO_SDK_WIN_BIN_DIR, PKGTOOL_DIR, PKGTOOL_EXE, PROFILE, ROOT,
+    BUNDLE_ROOT, CLANG_EXE, LLD_EXE, LLVM_DIR, LOCK, OO_SDK_WIN_BIN_DIR, PKGTOOL_DIR, PKGTOOL_EXE, PROFILE, ROOT,
     environment, pkgtool_command, profile, read_json, run, sha256, write_json,
 )
 from .inputs import _env_flag, _parse_sha256_override, stage_assets
@@ -53,15 +53,17 @@ def run_pkgtool(*args, cwd=ROOT, exe=None, pkg_label=None):
 
 def source_inventory():
     paths = [path for folder in ('rb4builder', 'core', 'patches', 'profiles')
-             for path in (ROOT / folder).rglob('*')
+             if (BUNDLE_ROOT / folder).is_dir()
+             for path in (BUNDLE_ROOT / folder).rglob('*')
              if path.is_file() and '__pycache__' not in path.parts]
-    paths += [ROOT / name for name in ('builder.py', 'build.ps1', 'install.ps1',
-                                      'requirements.txt', 'global.json', 'dependencies.lock.json')]
-    return {path.relative_to(ROOT).as_posix(): sha256(path) for path in paths}
+    paths += [BUNDLE_ROOT / name for name in ('builder.py', 'build.ps1', 'install.ps1',
+                                              'requirements.txt', 'global.json', 'dependencies.lock.json')
+              if (BUNDLE_ROOT / name).is_file()]
+    return {path.relative_to(BUNDLE_ROOT).as_posix(): sha256(path) for path in paths}
 
 
 def assemble_workspace(work):
-    shutil.copytree(ROOT / 'core', work)
+    shutil.copytree(BUNDLE_ROOT / 'core', work)
     for folder in ('stock', 'staging/stock-update', 'dist', 'native/generated',
                    'static/generated', 'static/build1', 'static/build2'):
         (work / folder).mkdir(parents=True, exist_ok=True)
@@ -304,7 +306,12 @@ def build(values, evidence, compile_only=False, *,
 
     def core(script):
         try:
-            return run([sys.executable, work / script], cwd=work, env=env,
+            script_cmd = (
+                [sys.executable, '--run-script', str(work / script)]
+                if getattr(sys, 'frozen', False) else
+                [sys.executable, work / script]
+            )
+            return run(script_cmd, cwd=work, env=env,
                        log=work / 'logs' / (Path(script).stem + '.log'))
         except RuntimeError as exc:
             friendly = format_pkgtool_error(exc, pkg_label=values['update_pkg'].name)
@@ -510,7 +517,12 @@ def resume_packaging(work_dir):
         return action()
 
     def core(script):
-        return run([sys.executable, work / script], cwd=work, env=env,
+        script_cmd = (
+            [sys.executable, '--run-script', str(work / script)]
+            if getattr(sys, 'frozen', False) else
+            [sys.executable, work / script]
+        )
+        return run(script_cmd, cwd=work, env=env,
                    log=work / 'logs' / (Path(script).stem + '.log'))
 
     try:

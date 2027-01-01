@@ -1,12 +1,14 @@
 """Main window assembling the 4 streamlined tabs and collapsed-by-default log drawer."""
+from pathlib import Path
 import base64
 from PySide6.QtCore import QByteArray, QRect, Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QMainWindow, QTabWidget, QVBoxLayout, QWidget,
 )
-from ..common import ROOT
+from ..common import BUNDLE_ROOT, ROOT
 from . import GUI_VERSION
+from .byo import ByoToolsSetupCard
 from .settings import load_settings, save_settings
 from .tab_dlc import DlcMergerTab
 from .tab_merger import GameMergerTab
@@ -15,7 +17,7 @@ from .tab_utilities import UtilitiesTab
 from .theme import DARK_STYLESHEET
 from .widgets import CollapsibleLogDrawer
 
-BANNER_PATH = ROOT / 'docs/images/banner.png'
+BANNER_PATH = BUNDLE_ROOT / 'docs/images/banner.png'
 
 
 def load_trimmed_banner_pixmap(path=BANNER_PATH):
@@ -47,10 +49,13 @@ def load_trimmed_banner_pixmap(path=BANNER_PATH):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, settings_path=None):
+    def __init__(self, settings_path=None, app_root=None):
         super().__init__()
         self._settings_path = settings_path
+        self._app_root = Path(app_root) if app_root is not None else None
         self.settings = load_settings(settings_path) if settings_path else load_settings()
+        if self._app_root is not None and not (settings_path and Path(settings_path).is_file()):
+            self.settings['last_packager'] = str(self._app_root / 'inputs/tools/orbis-pub-cmd.exe')
         self.setWindowTitle(f'RB4DX PKGDX  v{GUI_VERSION}')
         self.setMinimumSize(940, 680)
         self.setStyleSheet(DARK_STYLESHEET)
@@ -83,6 +88,10 @@ class MainWindow(QMainWindow):
             banner_layout.addStretch()
             root.addWidget(self.banner_frame)
 
+        self.byo_card = ByoToolsSetupCard(root=self._app_root)
+        self.byo_card.refresh_visibility(configured_path=self.settings.get('last_packager'))
+        root.addWidget(self.byo_card)
+
         self.tabs = QTabWidget()
         self.updater_tab = UpdaterTab(self.settings)
         self.merger_tab = GameMergerTab(self.settings)
@@ -98,6 +107,11 @@ class MainWindow(QMainWindow):
         # Collapsed by default; auto-expands only on error
         self.log_drawer = CollapsibleLogDrawer(expanded=bool(self.settings.get('log_drawer_open', False)))
         root.addWidget(self.log_drawer)
+
+        self.byo_card.packager_imported.connect(self._on_byo_packager_imported)
+        self.updater_tab.packager_edit.textChanged.connect(
+            lambda txt: self.byo_card.refresh_visibility(configured_path=txt.strip())
+        )
 
         for tab in (self.updater_tab, self.merger_tab):
             tab.log_message.connect(self.log_drawer.append_log)
@@ -128,6 +142,12 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_banner_pixmap()
+
+    def _on_byo_packager_imported(self, installed_path):
+        self.settings['last_packager'] = installed_path
+        self.updater_tab.packager_edit.setText(installed_path)
+        self.byo_card.refresh_visibility(configured_path=installed_path)
+        self.log_drawer.append_log(f'Imported BYO packager into tools folder: {installed_path}')
 
     def _on_tab_changed(self, index):
         if index == 3:

@@ -8,7 +8,7 @@ import sys
 import tarfile
 import urllib.request
 from .common import (
-    CLANG_EXE, LLD_EXE, LLVM_DIR, LLVM_VERSION, LOCK, OO_SDK_DIR, OO_SDK_WIN_BIN_DIR,
+    BUNDLE_ROOT, CLANG_EXE, LLD_EXE, LLVM_DIR, LLVM_VERSION, LOCK, OO_SDK_DIR, OO_SDK_WIN_BIN_DIR,
     PKGTOOL_DIR, PKGTOOL_EXE, ROOT,
     llvm_tool_path, pkgtool_command, read_json, run, sha256, write_json,
 )
@@ -315,7 +315,7 @@ def install():
         print(f'Preparing {name} at {source["commit"][:12]}...', flush=True)
         checkout(name, source)
     library = ROOT / '.cache/liborbispkg'
-    patch = ROOT / 'patches/liborbispkg.patch'
+    patch = BUNDLE_ROOT / 'patches/liborbispkg.patch'
     try:
         run(['git', '-C', library, 'apply', '--check', patch], capture=True)
     except RuntimeError:
@@ -330,7 +330,7 @@ def install():
         text = (library / name).read_text(encoding='utf-8')
         if hashlib.sha256(text.encode('utf-8')).hexdigest() != expected:
             raise RuntimeError('Modified dependency file content does not match expected SHA256: ' + name)
-    shutil.copyfile(ROOT / 'patches/PkgTool.Local.csproj', library / 'PkgTool.Local.csproj')
+    shutil.copyfile(BUNDLE_ROOT / 'patches/PkgTool.Local.csproj', library / 'PkgTool.Local.csproj')
     oo_sdk = sysroot(lock['sysroot'])
     print('Preparing portable Windows LLVM 18.1.8...', flush=True)
     llvm_versions = setup_llvm(lock.get('llvm', DEFAULT_LLVM_SPEC))

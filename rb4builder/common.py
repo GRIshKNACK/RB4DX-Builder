@@ -3,10 +3,23 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 
-ROOT = Path(__file__).resolve().parents[1]
-PROFILE = ROOT / 'profiles/us-02.21-ps5-13.60.json'
-LOCK = ROOT / 'dependencies.lock.json'
+
+def resolve_roots():
+    """Return (app_root, bundle_root) for both source checkouts and PyInstaller frozen onedir builds."""
+    if getattr(sys, 'frozen', False):
+        app_root = Path(sys.executable).resolve().parent
+        meipass = getattr(sys, '_MEIPASS', None)
+        bundle_root = Path(meipass).resolve() if meipass else app_root
+        return app_root, bundle_root
+    repo_root = Path(__file__).resolve().parents[1]
+    return repo_root, repo_root
+
+
+ROOT, BUNDLE_ROOT = resolve_roots()
+PROFILE = BUNDLE_ROOT / 'profiles/us-02.21-ps5-13.60.json'
+LOCK = BUNDLE_ROOT / 'dependencies.lock.json'
 PKGTOOL_DIR = ROOT / '.cache/tools/pkgtool-win-x64'
 PKGTOOL_EXE = PKGTOOL_DIR / 'PkgTool.Local.exe'
 LLVM_VERSION = '18.1.8'

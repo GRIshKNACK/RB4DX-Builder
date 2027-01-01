@@ -232,7 +232,9 @@ def resolve_inputs(base=None, update=None, deluxe=None, packager=None, standalon
             raise ValueError(f'Missing {label}: {path}. See the input files section of the README.')
     if values['base_pkg'] is not None and values['base_pkg'] == values['update_pkg']:
         raise ValueError('Base 01.00 PKG and update 02.21 PKG must be different files.')
-    if any(path is not None and (path.is_relative_to(ROOT / '.work') or path.is_relative_to(ROOT / 'dist'))
+    work_root = (ROOT / '.work').resolve()
+    dist_root = (ROOT / 'dist').resolve()
+    if any(path is not None and (path.is_relative_to(work_root) or path.is_relative_to(dist_root))
            for path in values.values()):
         raise ValueError('Inputs cannot be inside .work or dist; place them in inputs/ or an external folder.')
     return values

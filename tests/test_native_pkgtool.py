@@ -135,7 +135,7 @@ class NativeWindowsPkgToolTests(unittest.TestCase):
         win_pkg = Path(r'D:\My Games\Rock Band 4 [US]\UP8802 (v02.21).pkg')
         win_out = Path(r'D:\Projects\RB4DX-Builder\.work\run 1\stock\eboot.bin')
         cmd = common.pkgtool_command('pkg_extractfile', win_pkg, 'eboot.bin', win_out)
-        self.assertEqual(cmd[0], str(common.ROOT / '.cache/tools/pkgtool-win-x64/PkgTool.Local.exe'))
+        self.assertEqual(cmd[0], str(common.CACHE_DIR / 'tools/pkgtool-win-x64/PkgTool.Local.exe'))
         self.assertEqual(cmd[1:], ['pkg_extractfile', str(win_pkg), 'eboot.bin', str(win_out)])
         self.assertFalse(any(tok.lower().startswith('wsl') for tok in cmd))
         self.assertNotIn('dotnet', cmd)
@@ -216,7 +216,7 @@ class NativeWindowsPkgToolTests(unittest.TestCase):
         pipeline_src = (common.ROOT / 'rb4builder/pipeline.py').read_text(encoding='utf-8')
         self.assertNotIn('PkgTool.Local.dll', pipeline_src)
         self.assertNotIn('linux_path', pipeline_src)
-        self.assertIn('.cache/tools/pkgtool-win-x64', pipeline_src)
+        self.assertIn('tools/pkgtool-win-x64', pipeline_src)
 
         # Phase 2: build.py invokes native compile.py directly (zero WSL)
         build_src = (common.ROOT / 'core/static/build.py').read_text(encoding='utf-8')

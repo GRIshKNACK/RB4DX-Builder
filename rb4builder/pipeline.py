@@ -6,8 +6,8 @@ import shutil
 import sys
 import uuid
 from .common import (
-    BUNDLE_ROOT, CLANG_EXE, LLD_EXE, LLVM_DIR, LOCK, OO_SDK_WIN_BIN_DIR, PKGTOOL_DIR, PKGTOOL_EXE, PROFILE, ROOT,
-    environment, pkgtool_command, profile, read_json, run, sha256, write_json,
+    BUNDLE_ROOT, CACHE_DIR, CLANG_EXE, LLD_EXE, LLVM_DIR, LOCK, OO_SDK_WIN_BIN_DIR, PKGTOOL_DIR, PKGTOOL_EXE, PROFILE, ROOT,
+    active_llvm_dir, environment, pkgtool_command, profile, read_json, run, sha256, write_json,
 )
 from .inputs import _env_flag, _parse_sha256_override, stage_assets
 
@@ -68,13 +68,13 @@ def assemble_workspace(work):
                    'static/generated', 'static/build1', 'static/build2'):
         (work / folder).mkdir(parents=True, exist_ok=True)
     for source, destination in (
-        ('.cache/plugin/source', 'upstream/source'),
-        ('.cache/plugin/include', 'upstream/include'),
-        ('.cache/openorbis/include', 'tools/OpenOrbis/include'),
-        ('.cache/oo-sdk/include', 'tools/oo-sdk/include'),
-        ('.cache/tools/pkgtool-win-x64', 'bin/pkgtool'),
+        ('plugin/source', 'upstream/source'),
+        ('plugin/include', 'upstream/include'),
+        ('openorbis/include', 'tools/OpenOrbis/include'),
+        ('oo-sdk/include', 'tools/oo-sdk/include'),
+        ('tools/pkgtool-win-x64', 'bin/pkgtool'),
     ):
-        shutil.copytree(ROOT / source, work / destination)
+        shutil.copytree(CACHE_DIR / source, work / destination)
     if OO_SDK_WIN_BIN_DIR.is_dir():
         shutil.copytree(OO_SDK_WIN_BIN_DIR, work / 'tools/oo-sdk/bin/windows')
     shutil.copyfile(PROFILE, work / 'profile.json')
@@ -323,12 +323,13 @@ def build(values, evidence, compile_only=False, *,
         return run_pkgtool(*args, cwd=work, pkg_label=values['update_pkg'].name)
 
     try:
+        resolved_llvm = active_llvm_dir(CACHE_DIR)
         config = {name: (str(path) if path is not None else None) for name, path in values.items()}
         config['package_mode'] = package_mode
         config['pkgtool'] = str(PKGTOOL_EXE)
-        config['llvm_dir'] = str(LLVM_DIR)
-        config['clang'] = str(CLANG_EXE)
-        config['lld'] = str(LLD_EXE)
+        config['llvm_dir'] = str(resolved_llvm)
+        config['clang'] = str(resolved_llvm / 'bin/clang.exe')
+        config['lld'] = str(resolved_llvm / 'bin/ld.lld.exe')
         if OO_SDK_WIN_BIN_DIR.is_dir():
             config['oo_sdk_win_bin'] = str(OO_SDK_WIN_BIN_DIR)
         if evidence.get('title_id'):
@@ -459,7 +460,7 @@ def build(values, evidence, compile_only=False, *,
              lambda: [core(script) for script in ('static/restore_npbind.py', 'static/verify_package.py')])
         verification = read_json(work / 'static/package-verification.json')
         output_name = verification.get('output_name', NAME)
-        tool_versions = read_json(ROOT / '.cache/setup.json')
+        tool_versions = read_json(CACHE_DIR / 'setup.json')
         if source_inventory() != source_hashes:
             raise RuntimeError('Builder source files changed during execution. The package stays in .work and is not published to dist.')
         report = make_build_report(identity, evidence, selection, tool_versions, source_hashes, compiled, verification)
@@ -532,7 +533,7 @@ def resume_packaging(work_dir):
              lambda: [core(script) for script in ('static/restore_npbind.py', 'static/verify_package.py')])
         verification = read_json(work / 'static/package-verification.json')
         output_name = verification.get('output_name', NAME)
-        tool_versions = read_json(ROOT / '.cache/setup.json')
+        tool_versions = read_json(CACHE_DIR / 'setup.json')
         report = make_build_report(identity, evidence, selection, tool_versions, source_hashes, compiled, verification)
         destination = ROOT / 'dist' / identity
         if destination.exists():

@@ -23,11 +23,11 @@ class NativeWindowsCompileAndVerifyFsTests(unittest.TestCase):
     def test_llvm_path_resolution_and_setup_helpers(self):
         self.assertEqual(
             common.llvm_tool_path('clang.exe'),
-            common.ROOT / '.cache/tools/llvm-18.1.8/bin/clang.exe',
+            common.CACHE_DIR / 'tools/llvm-18.1.8/bin/clang.exe',
         )
         self.assertEqual(
             common.llvm_tool_path('ld.lld.exe'),
-            common.ROOT / '.cache/tools/llvm-18.1.8/bin/ld.lld.exe',
+            common.CACHE_DIR / 'tools/llvm-18.1.8/bin/ld.lld.exe',
         )
         self.assertTrue(setup_mod._should_extract_llvm_member('bin/clang.exe'))
         self.assertTrue(setup_mod._should_extract_llvm_member('bin/clang++.exe'))
@@ -238,6 +238,195 @@ class NativeWindowsCompileAndVerifyFsTests(unittest.TestCase):
         self.assertIn('pyinstaller', wf_text.lower())
         self.assertIn("tags:\n      - 'v*'", wf_text)
         self.assertIn('workflow_dispatch', wf_text)
+
+    def test_shared_cache_vs_portable_and_system_llvm_detection_and_3_tier_fallback(self):
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app_root = tmp_path / 'installed-app'
+            app_root.mkdir()
+            fake_localappdata = tmp_path / 'LocalAppData'
+            fake_localappdata.mkdir()
+
+            # 1. Shared %LocalAppData%\RB4DX-PKGDX\cache default on fresh Windows install
+            c_shared = common.resolve_cache_dir(
+                app_root,
+                env={'LOCALAPPDATA': str(fake_localappdata)},
+                platform_name='nt',
+            )
+            self.assertEqual(c_shared, fake_localappdata / 'RB4DX-PKGDX/cache')
+
+            # 2. RB4DX_PORTABLE_CACHE=1 overrides to <app_root>/.cache
+            c_env_port = common.resolve_cache_dir(
+                app_root,
+                env={'LOCALAPPDATA': str(fake_localappdata), 'RB4DX_PORTABLE_CACHE': '1'},
+                platform_name='nt',
+            )
+            self.assertEqual(c_env_port, app_root / '.cache')
+
+            # 3. `.portable` marker file next to app overrides to <app_root>/.cache
+            marker_file = app_root / '.portable'
+            marker_file.write_text('', encoding='utf-8')
+            c_marker = common.resolve_cache_dir(
+                app_root,
+                env={'LOCALAPPDATA': str(fake_localappdata)},
+                platform_name='nt',
+            )
+            self.assertEqual(c_marker, app_root / '.cache')
+            marker_file.unlink()
+
+            # 4. Existing populated <app_root>/.cache/tools is preserved for existing users
+            (app_root / '.cache/tools/pkgtool-win-x64').mkdir(parents=True)
+            c_existing = common.resolve_cache_dir(
+                app_root,
+                env={'LOCALAPPDATA': str(fake_localappdata)},
+                platform_name='nt',
+            )
+            self.assertEqual(c_existing, app_root / '.cache')
+
+            # 5. System LLVM 18.x detection accepts 18.x and rejects 19.x / incomplete dirs
+            sys_llvm_18 = tmp_path / 'SystemLLVM18/bin'
+            sys_llvm_18.mkdir(parents=True)
+            for exe_name in ('clang.exe', 'ld.lld.exe', 'lld-link.exe'):
+                (sys_llvm_18 / exe_name).write_bytes(b'MZ')
+
+            sys_llvm_19 = tmp_path / 'SystemLLVM19/bin'
+            sys_llvm_19.mkdir(parents=True)
+            for exe_name in ('clang.exe', 'ld.lld.exe', 'lld-link.exe'):
+                (sys_llvm_19 / exe_name).write_bytes(b'MZ')
+
+            def fake_verify_sys(llvm_dir):
+                if 'SystemLLVM18' in str(llvm_dir):
+                    return {'clang': 'clang version 18.1.4', 'lld': 'LLD 18.1.4'}
+                raise RuntimeError('clang.exe must be LLVM 18')
+
+            with patch.object(setup_mod, 'SYSTEM_LLVM_BIN_DIRS', ()):
+                found = setup_mod.detect_system_llvm_18(
+                    extra_bin_dirs=[sys_llvm_19, sys_llvm_18],
+                    which_fn=lambda _n: None,
+                    verify_fn=fake_verify_sys,
+                )
+            self.assertIsNotNone(found)
+            self.assertEqual(found[0], sys_llvm_18.parent)
+            self.assertIn('18.1.4', found[1]['clang'])
+
+            # Tier 1 reuse inside setup_llvm skips downloading completely
+            tier1_cache = tmp_path / 'tier1-cache'
+            res_sys = setup_mod.setup_llvm(
+                cache_dir=tier1_cache,
+                destination=tier1_cache / 'tools/llvm-18.1.8',
+                allow_system_llvm=True,
+                system_detector=lambda: (sys_llvm_18.parent, {'clang': 'clang version 18.1.4', 'lld': 'LLD 18.1.4'}),
+                opener=lambda _u: (_ for _ in ()).throw(AssertionError('Should not download when system LLVM 18 exists')),
+            )
+            self.assertEqual(res_sys['source'], 'system')
+            self.assertEqual(res_sys['llvm_dir'], str(sys_llvm_18.parent))
+
+            # 6. Tier 2 minimal ZIP fast path + Tier 3 fallback on minimal failure + atomic staging cleanup
+            zip_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel in (
+                    'bin/clang.exe', 'bin/ld.lld.exe', 'bin/lld-link.exe',
+                    'bin/llvm-objcopy.exe', 'bin/llvm-readelf.exe',
+                    'bin/vcruntime140.dll', 'lib/clang/18/include/stdarg.h', 'LICENSE.TXT',
+                ):
+                    zf.writestr(rel, b'MZ-' + rel.encode('ascii'))
+            min_zip_bytes = zip_buf.getvalue()
+            min_zip_sha = hashlib.sha256(min_zip_bytes).hexdigest()
+
+            class _FakeStream(io.BytesIO):
+                def __init__(self, data):
+                    super().__init__(data)
+                    self.headers = {'Content-Length': str(len(data))}
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    self.close()
+
+            def fake_run_ok(args, **kwargs):
+                exe = Path(args[0]).name.lower()
+                if exe == 'clang.exe':
+                    return 'clang version 18.1.8'
+                if exe == 'ld.lld.exe':
+                    return 'LLD 18.1.8'
+                raise AssertionError(f'Unexpected command: {args}')
+
+            tier2_cache = tmp_path / 'tier2-cache'
+            tier2_dest = tier2_cache / 'tools/llvm-18.1.8'
+            with patch('rb4builder.setup.run', side_effect=fake_run_ok):
+                res_min = setup_mod.setup_llvm(
+                    minimal_spec={'version': '18.1.8', 'url': 'https://example.invalid/min.zip', 'sha256': min_zip_sha},
+                    cache_dir=tier2_cache,
+                    destination=tier2_dest,
+                    allow_system_llvm=False,
+                    opener=lambda _u: _FakeStream(min_zip_bytes),
+                )
+            self.assertEqual(res_min['source'], 'minimal-zip')
+            self.assertTrue((tier2_dest / 'bin/clang.exe').is_file())
+            self.assertTrue((tier2_dest / 'LICENSE.TXT').is_file())
+            self.assertFalse(any(tier2_dest.parent.glob('llvm-18.1.8.staging-*')))
+
+            # Tier 2 failure (bad SHA-256) cleans up staging and falls back to Tier 3 upstream .tar.xz
+            tier3_cache = tmp_path / 'tier3-cache'
+            tier3_cache.mkdir()
+            tier3_dest = tier3_cache / 'tools/llvm-18.1.8'
+            upstream_tar = tier3_cache / 'clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz'
+            with tarfile.open(upstream_tar, 'w:xz') as tf:
+                prefix = 'clang+llvm-18.1.8-x86_64-pc-windows-msvc/'
+                for rel in (
+                    'bin/clang.exe', 'bin/ld.lld.exe', 'bin/lld-link.exe',
+                    'bin/llvm-objcopy.exe', 'bin/llvm-readelf.exe',
+                    'bin/vcruntime140.dll', 'lib/clang/18/include/stdarg.h',
+                ):
+                    payload = b'MZ-' + rel.encode('ascii')
+                    info = tarfile.TarInfo(name=prefix + rel)
+                    info.size = len(payload)
+                    tf.addfile(info, io.BytesIO(payload))
+            upstream_sha = common.sha256(upstream_tar)
+
+            with patch('rb4builder.setup.run', side_effect=fake_run_ok):
+                res_fb = setup_mod.setup_llvm(
+                    spec={'version': '18.1.8', 'url': 'https://example.invalid/up.tar.xz', 'sha256': upstream_sha},
+                    minimal_spec={'version': '18.1.8', 'url': 'https://example.invalid/min.zip', 'sha256': '0' * 64},
+                    cache_dir=tier3_cache,
+                    destination=tier3_dest,
+                    allow_system_llvm=False,
+                    opener=lambda _u: _FakeStream(b'CORRUPT'),
+                    use_native_tar=False,
+                )
+            self.assertEqual(res_fb['source'], 'upstream-tar-xz')
+            self.assertTrue((tier3_dest / 'bin/clang.exe').is_file())
+            self.assertFalse(any(tier3_dest.parent.glob('llvm-18.1.8.staging-*')))
+            self.assertFalse((tier3_cache / 'llvm-18.1.8-win64-minimal.zip.part').exists())
+
+            # Atomic staging cleanup on verification failure leaves zero staging leftovers
+            fail_cache = tmp_path / 'fail-cache'
+            fail_cache.mkdir()
+            fail_dest = fail_cache / 'tools/llvm-18.1.8'
+            fail_tar = fail_cache / 'clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz'
+            fail_tar.write_bytes(upstream_tar.read_bytes())
+            with patch('rb4builder.setup.verify_llvm_native', side_effect=RuntimeError('broken binary')):
+                with self.assertRaisesRegex(RuntimeError, 'broken binary'):
+                    setup_mod.setup_llvm(
+                        spec={'version': '18.1.8', 'url': 'https://example.invalid/up.tar.xz', 'sha256': upstream_sha},
+                        cache_dir=fail_cache,
+                        destination=fail_dest,
+                        allow_system_llvm=False,
+                        use_native_tar=False,
+                    )
+            self.assertFalse(fail_dest.exists())
+            self.assertFalse(any((fail_cache / 'tools').glob('llvm-18.1.8.staging-*')) if (fail_cache / 'tools').exists() else False)
+
+        # Verify build-llvm-minimal.yml workflow invariants
+        min_wf = common.ROOT / '.github/workflows/build-llvm-minimal.yml'
+        self.assertTrue(min_wf.is_file())
+        min_wf_text = min_wf.read_text(encoding='utf-8')
+        self.assertIn('workflow_dispatch', min_wf_text)
+        self.assertIn('windows-latest', min_wf_text)
+        self.assertIn('--target=x86_64-scei-ps4', min_wf_text)
+        self.assertIn('--latest=false', min_wf_text)
+        self.assertIn('llvm-18.1.8-win64-minimal.zip', min_wf_text)
 
 
 if __name__ == '__main__':

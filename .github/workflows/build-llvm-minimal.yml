@@ -1,0 +1,207 @@
+name: Build Minimal Windows LLVM 18.1.8 Toolchain
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Dedicated toolchain release tag (never marked as latest)'
+        required: false
+        default: 'toolchain-llvm-18.1.8'
+
+permissions:
+  contents: write
+
+jobs:
+  build-minimal-llvm:
+    name: Build & Verify Minimal LLVM 18.1.8 (win64)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download & verify official LLVM 18.1.8 archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lock = Get-Content 'dependencies.lock.json' -Raw | ConvertFrom-Json
+          $url = $lock.llvm.url
+          $expectedSha = $lock.llvm.sha256.ToLowerInvariant()
+          $version = $lock.llvm.version
+          "LLVM_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LLVM_UPSTREAM_SHA=$expectedSha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          New-Item -ItemType Directory -Force -Path 'llvm-work' | Out-Null
+          $archive = Join-Path $PWD 'llvm-work\upstream-llvm.tar.xz'
+          Write-Host "Downloading official LLVM $version from $url ..."
+          curl.exe -fL --retry 3 --retry-delay 5 -o $archive $url
+          if ($LASTEXITCODE -ne 0) {
+            throw "curl.exe failed with exit code $LASTEXITCODE"
+          }
+          $actualSha = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha) {
+            throw "SHA-256 mismatch for upstream LLVM archive: got $actualSha, expected $expectedSha"
+          }
+          Write-Host "Verified upstream SHA-256: $actualSha"
+
+      - name: Extract minimal required binaries, runtime DLLs, and headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:LLVM_VERSION
+          $archive = Join-Path $PWD 'llvm-work\upstream-llvm.tar.xz'
+          $stage = Join-Path $PWD 'llvm-work\trimmed'
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $topDir = "clang+llvm-$version-x86_64-pc-windows-msvc"
+          # Selective extraction with Windows bsdtar (fast C xz decoder)
+          tar.exe -xf $archive -C $stage --strip-components=1 `
+            "$topDir/bin/clang.exe" `
+            "$topDir/bin/ld.lld.exe" `
+            "$topDir/bin/lld-link.exe" `
+            "$topDir/bin/llvm-objcopy.exe" `
+            "$topDir/bin/llvm-readelf.exe" `
+            "$topDir/bin/*.dll" `
+            "$topDir/lib/clang/18/include"
+          if ($LASTEXITCODE -ne 0) {
+            throw "tar.exe selective extraction failed with exit code $LASTEXITCODE"
+          }
+
+          # Also extract LICENSE.TXT if present in the upstream tarball (non-fatal if named differently)
+          tar.exe -xf $archive -C $stage --strip-components=1 "$topDir/LICENSE.TXT" 2>$null
+          if (-not (Test-Path (Join-Path $stage 'LICENSE.TXT'))) {
+            @"
+          Apache License v2.0 with LLVM Exceptions
+          Upstream LLVM $version (https://github.com/llvm/llvm-project/releases/tag/llvmorg-$version)
+          Source SHA-256: $($env:LLVM_UPSTREAM_SHA)
+          "@ | Set-Content -Path (Join-Path $stage 'LICENSE.TXT') -Encoding ascii
+          }
+
+          $binDir = Join-Path $stage 'bin'
+          Get-ChildItem $binDir | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
+          $totalBytes = (Get-ChildItem -Path $stage -Recurse -File | Measure-Object -Property Length -Sum).Sum
+          Write-Host ("Trimmed uncompressed size: {0:N2} MiB" -f ($totalBytes / 1MB))
+
+      - name: Smoke-test trimmed LLVM (version + PS4 cross-compile + Windows DLL link)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $PWD 'llvm-work\trimmed'
+          $clang = Join-Path $stage 'bin\clang.exe'
+          $lld = Join-Path $stage 'bin\ld.lld.exe'
+          $lldLink = Join-Path $stage 'bin\lld-link.exe'
+
+          $clangVer = (& $clang --version | Select-Object -First 1)
+          $lldVer = (& $lld --version | Select-Object -First 1)
+          $lldLinkVer = (& $lldLink --version | Select-Object -First 1)
+          Write-Host "clang:    $clangVer"
+          Write-Host "ld.lld:   $lldVer"
+          Write-Host "lld-link: $lldLinkVer"
+          if ($clangVer -notmatch '18\.1\.8' -or $lldVer -notmatch '18\.1\.8') {
+            throw "Unexpected LLVM version output."
+          }
+
+          $smokeDir = Join-Path $PWD 'llvm-work\smoke'
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          $testC = Join-Path $smokeDir 'smoke.c'
+          @'
+          #include <stdint.h>
+          #include <stddef.h>
+          #include <stdarg.h>
+
+          int64_t rb4dx_smoke_add(int64_t a, int64_t b) {
+              return a + b;
+          }
+          '@ | Set-Content -Path $testC -Encoding ascii
+
+          # 1. PS4 SCEI target compile test
+          & $clang --target=x86_64-scei-ps4 -ffreestanding -fno-builtin -fPIE -O2 -c $testC -o (Join-Path $smokeDir 'smoke_ps4.o')
+          if ($LASTEXITCODE -ne 0) { throw "PS4 target compile smoke test failed ($LASTEXITCODE)" }
+
+          # 2. FreeBSD12 ELF target compile + ld.lld relocatable link (exact flags used by core/static/compile.py)
+          & $clang --target=x86_64-pc-freebsd12-elf -ffreestanding -fno-builtin -fPIE -mcmodel=small -fvisibility=hidden -fno-jump-tables -fno-stack-protector -mno-red-zone -O2 -c $testC -o (Join-Path $smokeDir 'smoke_fbsd.o')
+          if ($LASTEXITCODE -ne 0) { throw "FreeBSD12 ELF compile smoke test failed ($LASTEXITCODE)" }
+          & $lld -m elf_x86_64 -r (Join-Path $smokeDir 'smoke_fbsd.o') -o (Join-Path $smokeDir 'smoke_linked.o')
+          if ($LASTEXITCODE -ne 0) { throw "ld.lld link smoke test failed ($LASTEXITCODE)" }
+
+          # 3. Freestanding Windows DLL compile + lld-link (exact flags used by core/static/verify_fs.py)
+          & $clang --target=x86_64-pc-windows-msvc -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe -O2 -c $testC -o (Join-Path $smokeDir 'smoke_win.obj')
+          if ($LASTEXITCODE -ne 0) { throw "Windows freestanding compile smoke test failed ($LASTEXITCODE)" }
+          & $lldLink /DLL /NOENTRY /NOLOGO /EXPORT:rb4dx_smoke_add "/OUT:$(Join-Path $smokeDir 'smoke_win.dll')" (Join-Path $smokeDir 'smoke_win.obj')
+          if ($LASTEXITCODE -ne 0) { throw "lld-link DLL smoke test failed ($LASTEXITCODE)" }
+
+          Write-Host "All trimmed LLVM smoke tests PASSED!"
+
+      - name: Package llvm-18.1.8-win64-minimal.zip and SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:LLVM_VERSION
+          $stage = Join-Path $PWD 'llvm-work\trimmed'
+          $outDir = Join-Path $PWD 'llvm-work\out'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipName = "llvm-$version-win64-minimal.zip"
+          $zipPath = Join-Path $outDir $zipName
+          $shaPath = Join-Path $outDir "$zipName.sha256"
+
+          python -c @"
+          from pathlib import Path
+          import zipfile
+          stage = Path(r'$stage')
+          out_zip = Path(r'$zipPath')
+          with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for f in sorted(stage.rglob('*')):
+                  if f.is_file():
+                      zf.write(f, f.relative_to(stage).as_posix())
+          print(f'Wrote {out_zip} ({out_zip.stat().st_size} bytes)')
+          "@
+          if ($LASTEXITCODE -ne 0) { throw "Zip creation failed" }
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path $shaPath -Encoding ascii
+          $zipSize = (Get-Item $zipPath).Length
+          Write-Host ("Packaged $zipName ({0:N2} MiB), SHA-256: $hash" -f ($zipSize / 1MB))
+
+      - name: Publish dedicated toolchain release (not latest)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ("${{ inputs.release_tag }}") { "${{ inputs.release_tag }}" } else { "toolchain-llvm-$($env:LLVM_VERSION)" }
+          $outDir = Join-Path $PWD 'llvm-work\out'
+          $zipFile = Join-Path $outDir "llvm-$($env:LLVM_VERSION)-win64-minimal.zip"
+          $shaFile = Join-Path $outDir "llvm-$($env:LLVM_VERSION)-win64-minimal.zip.sha256"
+          $notes = @"
+          Pre-trimmed native Windows LLVM $($env:LLVM_VERSION) toolchain asset for fast first-time setup in RB4DX PKGDX.
+
+          - Derived from official upstream ``clang+llvm-$($env:LLVM_VERSION)-x86_64-pc-windows-msvc.tar.xz`` (SHA-256: ``$($env:LLVM_UPSTREAM_SHA)``)
+          - Contains only ``clang.exe``, ``ld.lld.exe``, ``lld-link.exe``, ``llvm-objcopy.exe``, ``llvm-readelf.exe``, required runtime DLLs, ``lib/clang/18/include/**``, and ``LICENSE.TXT``
+          - Smoke-tested in CI against PS4 ELF cross-compilation, ``ld.lld`` linking, and freestanding Windows ``lld-link`` DLL builds
+
+          > Dedicated toolchain asset release (not an app release; never marked ``latest``).
+          "@
+
+          $exists = $true
+          try {
+            gh release view $tag --repo "${{ github.repository }}" | Out-Null
+          } catch {
+            $exists = $false
+          }
+          if ($exists) {
+            gh release edit $tag --repo "${{ github.repository }}" --prerelease --latest=false --notes $notes
+            gh release upload $tag $zipFile $shaFile --repo "${{ github.repository }}" --clobber
+          } else {
+            gh release create $tag $zipFile $shaFile `
+              --repo "${{ github.repository }}" `
+              --title "Toolchain Asset: Minimal Windows LLVM $($env:LLVM_VERSION)" `
+              --notes $notes `
+              --prerelease `
+              --latest=false
+          }

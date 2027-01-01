@@ -8,7 +8,7 @@ import re
 import struct
 import subprocess
 import tempfile
-from ..common import BUNDLE_ROOT, PKGTOOL_EXE, ROOT, environment, pkgtool_command
+from ..common import BUNDLE_ROOT, PKGTOOL_EXE, ROOT, environment, pkgtool_command, resolve_cache_dir
 from .inspector import PkgInfo, detect_rb4dx_pkg_kind, inspect_pkg_file
 from .universal import _stream_subprocess
 
@@ -58,13 +58,18 @@ def resolve_packager_exe(configured_path=None, *, root=None) -> Path | None:
 
 
 def resolve_pkgtool_exe(pkgtool_exe=None, *, root=None) -> Path | None:
-    """Resolve native Windows PkgTool.Local.exe (dev or frozen)."""
+    """Resolve native Windows PkgTool.Local.exe (dev or frozen, shared or portable cache)."""
     if pkgtool_exe is not None:
         p = Path(pkgtool_exe)
         return p if p.is_file() else None
     if root is not None:
-        p = Path(root) / '.cache/tools/pkgtool-win-x64/PkgTool.Local.exe'
-        return p if p.is_file() else None
+        for candidate in (
+            Path(root) / '.cache/tools/pkgtool-win-x64/PkgTool.Local.exe',
+            resolve_cache_dir(root) / 'tools/pkgtool-win-x64/PkgTool.Local.exe',
+        ):
+            if candidate.is_file():
+                return candidate
+        return None
     return PKGTOOL_EXE if PKGTOOL_EXE.is_file() else None
 
 

@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
-from ..common import LOCK, ROOT, environment, read_json, sha256
+from ..common import LOCK, ROOT, environment, read_json, resolve_cache_dir, sha256
 from ..setup import LLVM_REQUIRED_BINS, detect_windows_dotnet_sdk
 from .universal import _stream_subprocess
 from .widgets import CompatibilityBadge, WorkerThread
@@ -107,20 +107,42 @@ def check_dotnet_readiness(detector=None) -> ReadinessItem:
     )
 
 
-def check_toolchain_cache_readiness(root=None) -> ReadinessItem:
+def check_toolchain_cache_readiness(root=None, *, cache_dir=None) -> ReadinessItem:
     """Check whether the native Windows toolchain cache (PkgTool, LLVM 18, OpenOrbis) is ready."""
     base = Path(root) if root is not None else ROOT
-    cache = base / '.cache'
+    cache = Path(cache_dir) if cache_dir is not None else resolve_cache_dir(base)
+    # Also recognize a local <root>/.cache when tests stage artifacts directly under app_root/.cache
+    if cache_dir is None and not (cache / 'setup.json').is_file() and (base / '.cache/setup.json').is_file():
+        cache = base / '.cache'
+
     missing = []
     if not (cache / 'tools/pkgtool-win-x64/PkgTool.Local.exe').is_file():
         missing.append('PkgTool.Local.exe')
+
+    # Accept either cached portable LLVM or a validated system LLVM 18.x recorded in setup.json
+    llvm_ready = False
+    setup_json_path = cache / 'setup.json'
     llvm_bin = cache / 'tools/llvm-18.1.8/bin'
-    if not all((llvm_bin / name).is_file() for name in LLVM_REQUIRED_BINS):
+    if all((llvm_bin / name).is_file() for name in LLVM_REQUIRED_BINS):
+        llvm_ready = True
+    elif setup_json_path.is_file():
+        try:
+            recorded = read_json(setup_json_path).get('llvm_dir')
+            if recorded:
+                rec_bin = Path(recorded) / 'bin'
+                if ((rec_bin / 'clang.exe').is_file()
+                        and (rec_bin / 'ld.lld.exe').is_file()
+                        and (rec_bin / 'lld-link.exe').is_file()):
+                    llvm_ready = True
+        except Exception:
+            pass
+    if not llvm_ready:
         missing.append('LLVM 18.1.8')
+
     if not ((cache / 'oo-sdk/include/stdio.h').is_file()
             and (cache / 'oo-sdk/bin/windows/create-fself.exe').is_file()):
         missing.append('OpenOrbis SDK')
-    if not (cache / 'setup.json').is_file():
+    if not setup_json_path.is_file():
         missing.append('setup.json')
     if not missing:
         return ReadinessItem(
@@ -128,7 +150,7 @@ def check_toolchain_cache_readiness(root=None) -> ReadinessItem:
             label='Native Toolchain Cache',
             ready=True,
             badge_text='Native Toolchain · Ready',
-            detail='PkgTool.Local.exe, LLVM 18.1.8, and OpenOrbis SDK are cached natively.',
+            detail=f'PkgTool.Local.exe, LLVM 18, and OpenOrbis SDK are ready ({cache}).',
         )
     return ReadinessItem(
         key='toolchain',

@@ -17,18 +17,68 @@ def resolve_roots():
     return repo_root, repo_root
 
 
+def resolve_cache_dir(app_root=None, *, env=None, platform_name=None):
+    """Resolve the persistent native toolchain cache directory.
+
+    Precedence:
+      1. Portable mode: RB4DX_PORTABLE_CACHE=1 (or true/yes/on) or a `.portable` marker next to app_root -> <app_root>/.cache
+      2. Existing populated local cache: <app_root>/.cache/tools already has content -> <app_root>/.cache
+      3. Shared Windows per-user persistent cache: %LocalAppData%/RB4DX-PKGDX/cache
+      4. Fallback: <app_root>/.cache
+    """
+    base = Path(app_root) if app_root is not None else ROOT
+    environ = env if env is not None else os.environ
+    plat = platform_name if platform_name is not None else os.name
+
+    portable_env = str(environ.get('RB4DX_PORTABLE_CACHE', '')).strip().lower()
+    if portable_env in {'1', 'true', 'yes', 'on'} or (base / '.portable').exists():
+        return base / '.cache'
+
+    local_tools = base / '.cache/tools'
+    if local_tools.is_dir():
+        try:
+            if any(local_tools.iterdir()):
+                return base / '.cache'
+        except OSError:
+            pass
+
+    if plat == 'nt':
+        local_app_data = str(environ.get('LOCALAPPDATA', '')).strip()
+        if local_app_data:
+            return Path(local_app_data) / 'RB4DX-PKGDX/cache'
+
+    return base / '.cache'
+
+
 ROOT, BUNDLE_ROOT = resolve_roots()
+CACHE_DIR = resolve_cache_dir(ROOT)
 PROFILE = BUNDLE_ROOT / 'profiles/us-02.21-ps5-13.60.json'
 LOCK = BUNDLE_ROOT / 'dependencies.lock.json'
-PKGTOOL_DIR = ROOT / '.cache/tools/pkgtool-win-x64'
+PKGTOOL_DIR = CACHE_DIR / 'tools/pkgtool-win-x64'
 PKGTOOL_EXE = PKGTOOL_DIR / 'PkgTool.Local.exe'
 LLVM_VERSION = '18.1.8'
-LLVM_DIR = ROOT / '.cache/tools/llvm-18.1.8'
+LLVM_DIR = CACHE_DIR / 'tools/llvm-18.1.8'
 LLVM_BIN_DIR = LLVM_DIR / 'bin'
 CLANG_EXE = LLVM_BIN_DIR / 'clang.exe'
 LLD_EXE = LLVM_BIN_DIR / 'ld.lld.exe'
-OO_SDK_DIR = ROOT / '.cache/oo-sdk'
+OO_SDK_DIR = CACHE_DIR / 'oo-sdk'
 OO_SDK_WIN_BIN_DIR = OO_SDK_DIR / 'bin/windows'
+
+
+def active_llvm_dir(cache_dir=None):
+    """Return the active LLVM root (supporting reused system LLVM 18.x recorded in setup.json)."""
+    cdir = Path(cache_dir) if cache_dir is not None else CACHE_DIR
+    setup_json = cdir / 'setup.json'
+    if setup_json.is_file():
+        try:
+            recorded = read_json(setup_json).get('llvm_dir')
+            if recorded:
+                candidate = Path(recorded)
+                if (candidate / 'bin/clang.exe').is_file() and (candidate / 'bin/ld.lld.exe').is_file():
+                    return candidate
+        except Exception:
+            pass
+    return cdir / f'tools/llvm-{LLVM_VERSION}'
 
 
 def llvm_tool_path(tool_name, llvm_dir=None):
@@ -97,5 +147,5 @@ def profile():
 def environment():
     result = os.environ.copy()
     result['PYTHONUTF8'] = '1'
-    result['RB4DX_LLVM_DIR'] = str(LLVM_DIR)
+    result['RB4DX_LLVM_DIR'] = str(active_llvm_dir())
     return result

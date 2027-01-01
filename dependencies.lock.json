@@ -24,6 +24,12 @@
     "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz",
     "sha256": "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8"
   },
+  "llvm_minimal_windows": {
+    "version": "18.1.8",
+    "release_tag": "toolchain-llvm-18.1.8",
+    "url": "https://github.com/GRIshKNACK/RB4DX-Builder/releases/download/toolchain-llvm-18.1.8/llvm-18.1.8-win64-minimal.zip",
+    "sha256": ""
+  },
   "packager_sha256": "9d136a27a0739555329e46b61208b7105d4c5aea5644cbf8052bfed4250d0e1b",
   "local_overlay_text_sha256": {
     "PkgTool/Program.cs": "e4c958e30f1b053c401474c4d85e99e36dc1eb5d45df5cb0b40f5547a358aa7c",

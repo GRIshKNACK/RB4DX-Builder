@@ -1,10 +1,27 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller onedir spec producing RB4DX-PKGDX.exe (GUI) + rb4dx-cli.exe (CLI) in one shared folder."""
 from pathlib import Path
+import sys
 
 SPEC_DIR = Path(SPECPATH).resolve()
 REPO_ROOT = SPEC_DIR.parent
+if str(SPEC_DIR) not in sys.path:
+    sys.path.insert(0, str(SPEC_DIR))
+from version_info import build_vs_version_info
+
 APP_ICON = str(REPO_ROOT / 'docs/images/app-icon.ico')
+GUI_VERSION_INFO = build_vs_version_info(
+    original_filename='RB4DX-PKGDX.exe',
+    file_description='RB4DX PKGDX — Rock Band 4 Deluxe & PS4/PS5 PKG Builder',
+    internal_name='RB4DX-PKGDX',
+    repo_root=REPO_ROOT,
+)
+CLI_VERSION_INFO = build_vs_version_info(
+    original_filename='rb4dx-cli.exe',
+    file_description='RB4DX PKGDX Native Windows CLI Helper',
+    internal_name='rb4dx-cli',
+    repo_root=REPO_ROOT,
+)
 
 datas = [
     (str(REPO_ROOT / 'core'), 'core'),
@@ -69,6 +86,7 @@ gui_exe = EXE(
     upx=False,
     console=False,
     icon=APP_ICON,
+    version=GUI_VERSION_INFO,
 )
 
 cli_a = Analysis(
@@ -96,6 +114,7 @@ cli_exe = EXE(
     upx=False,
     console=True,
     icon=APP_ICON,
+    version=CLI_VERSION_INFO,
 )
 
 coll = COLLECT(

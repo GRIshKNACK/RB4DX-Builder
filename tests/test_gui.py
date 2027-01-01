@@ -1429,6 +1429,144 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         dlc_tab.close()
         app.processEvents()
 
+    def test_visual_polish_version_info_inno_bmps_live_telemetry_and_taskbar_alert(self):
+        import importlib.util
+        import os
+        import struct
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from rb4builder.gui.main_window import MainWindow
+        from rb4builder.gui.theme import DARK_STYLESHEET
+        from rb4builder.gui.widgets import (
+            GIB, MIB, find_active_output_pkg_size, format_byte_size,
+            format_elapsed, format_telemetry_text,
+        )
+
+        repo_root = Path(__file__).resolve().parents[1]
+
+        # 1. Banner-aligned theme palette (orange -> crimson -> electric blue)
+        self.assertIn('#f97316', DARK_STYLESHEET)
+        self.assertIn('#e11d48', DARK_STYLESHEET)
+        self.assertIn('#2563eb', DARK_STYLESHEET)
+        self.assertNotIn('#0284c7', DARK_STYLESHEET)
+        self.assertNotIn('#38bdf8', DARK_STYLESHEET)
+
+        # 2. Windows EXE VSVersionInfo builder & PyInstaller spec wiring
+        vi_spec = importlib.util.spec_from_file_location('packaging_version_info', repo_root / 'packaging/version_info.py')
+        vi_helper = importlib.util.module_from_spec(vi_spec)
+        vi_spec.loader.exec_module(vi_helper)
+
+        self.assertEqual(vi_helper.parse_version_tuple('0.2.1'), (0, 2, 1, 0))
+        self.assertEqual(vi_helper.parse_version_tuple('v1.4.2.9'), (1, 4, 2, 9))
+        with patch.dict(os.environ, {'APP_VERSION': 'v0.2.1'}):
+            self.assertEqual(vi_helper.read_app_version(repo_root), '0.2.1')
+
+        meta = vi_helper.build_version_metadata(
+            original_filename='RB4DX-PKGDX.exe',
+            file_description='RB4DX PKGDX GUI',
+            internal_name='RB4DX-PKGDX',
+            version='0.2.1',
+        )
+        self.assertEqual(meta['filevers'], (0, 2, 1, 0))
+        self.assertEqual(meta['strings']['ProductName'], 'RB4DX PKGDX')
+        self.assertEqual(meta['strings']['OriginalFilename'], 'RB4DX-PKGDX.exe')
+        self.assertEqual(meta['strings']['InternalName'], 'RB4DX-PKGDX')
+        self.assertEqual(meta['strings']['FileVersion'], '0.2.1.0')
+        self.assertEqual(meta['strings']['ProductVersion'], '0.2.1')
+
+        fake_vi = SimpleNamespace(
+            VSVersionInfo=lambda **kw: ('VSVersionInfo', kw),
+            FixedFileInfo=lambda **kw: ('FixedFileInfo', kw),
+            StringFileInfo=lambda kids: ('StringFileInfo', kids),
+            StringTable=lambda lang, entries: ('StringTable', lang, entries),
+            StringStruct=lambda k, v: (k, v),
+            VarFileInfo=lambda kids: ('VarFileInfo', kids),
+            VarStruct=lambda k, v: (k, v),
+        )
+        built_vi = vi_helper.build_vs_version_info(
+            original_filename='rb4dx-cli.exe',
+            file_description='CLI Helper',
+            version='0.2.1',
+            vi_module=fake_vi,
+        )
+        self.assertEqual(built_vi[0], 'VSVersionInfo')
+        self.assertEqual(built_vi[1]['ffi'][1]['filevers'], (0, 2, 1, 0))
+
+        spec_text = (repo_root / 'packaging/rb4dx-pkgdx.spec').read_text(encoding='utf-8')
+        self.assertIn('from version_info import build_vs_version_info', spec_text)
+        self.assertIn('version=GUI_VERSION_INFO', spec_text)
+        self.assertIn('version=CLI_VERSION_INFO', spec_text)
+
+        # 3. Inno Setup 24-bit BMP wizard branding assets & .iss wiring
+        for rel, exp_w, exp_h in (
+            ('docs/images/installer-sidebar.bmp', 164, 314),
+            ('docs/images/installer-small.bmp', 58, 58),
+        ):
+            raw = (repo_root / rel).read_bytes()
+            self.assertEqual(raw[:2], b'BM', rel)
+            w, h, planes, bpp = struct.unpack_from('<iiHH', raw, 18)
+            self.assertEqual((w, abs(h), planes, bpp), (exp_w, exp_h, 1, 24), rel)
+
+        iss_text = (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8')
+        self.assertIn('WizardStyle=modern', iss_text)
+        self.assertIn(r'WizardImageFile=..\docs\images\installer-sidebar.bmp', iss_text)
+        self.assertIn(r'WizardSmallImageFile=..\docs\images\installer-small.bmp', iss_text)
+
+        # 4. Elapsed timer formatting, active output PKG polling, and taskbar completion alert
+        self.assertEqual(format_elapsed(0), '00:00')
+        self.assertEqual(format_elapsed(102.7), '01:42')
+        self.assertEqual(format_byte_size(512 * MIB), '512.0 MiB')
+        self.assertEqual(format_byte_size(int(4.82 * GIB)), '4.82 GiB')
+        self.assertEqual(format_telemetry_text(102, None), 'Elapsed 01:42')
+        self.assertEqual(format_telemetry_text(102, int(4.82 * GIB)), 'Elapsed 01:42 · Output 4.82 GiB')
+
+        work_root = self.tmp / '.work'
+        run_out = work_root / 'merge-CUSA02084-test/out'
+        run_out.mkdir(parents=True)
+        started_wall = time.time() - 0.5
+        self.assertIsNone(find_active_output_pkg_size(work_root, since_timestamp=started_wall))
+        out_pkg = run_out / 'UP8802-CUSA02084_00-ROCKBAND4PS40000-A0100-V0221.pkg'
+        out_pkg.write_bytes(b'\x7fCNT' + b'\x00' * (2 * MIB))
+        self.assertEqual(find_active_output_pkg_size(work_root, since_timestamp=started_wall), out_pkg.stat().st_size)
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        win = MainWindow(
+            settings_path=self.tmp / 'telemetry-settings.json',
+            app_root=self.tmp,
+            dotnet_detector=lambda: '8.0.404',
+        )
+        try:
+            with patch.object(QApplication, 'alert') as mock_alert:
+                # Start worker -> telemetry timer active and visible
+                win.merger_tab.busy_changed.emit(True)
+                self.assertTrue(win.log_drawer._telemetry_timer.isActive())
+                self.assertFalse(win.log_drawer.telemetry_label.isHidden())
+                # Simulate img_create writing an active output PKG after build start
+                live_pkg = run_out / 'live-build.pkg'
+                live_pkg.write_bytes(b'\x7fCNT' + b'\x00' * (2 * MIB))
+                win.log_drawer._tick_telemetry()
+                self.assertIn('Elapsed ', win.log_drawer.telemetry_label.text())
+                self.assertIn('Output 2.0 MiB', win.log_drawer.telemetry_label.text())
+
+                # Finish while unfocused -> stops timer and triggers QApplication.alert(win, 0)
+                with patch.object(win, 'isActiveWindow', return_value=False):
+                    win.merger_tab.busy_changed.emit(False)
+                self.assertFalse(win.log_drawer._telemetry_timer.isActive())
+                mock_alert.assert_called_once_with(win, 0)
+
+                # Finish while active -> does NOT flash taskbar unnecessarily
+                mock_alert.reset_mock()
+                win.updater_tab.busy_changed.emit(True)
+                with patch.object(win, 'isActiveWindow', return_value=True):
+                    win.updater_tab.busy_changed.emit(False)
+                mock_alert.assert_not_called()
+        finally:
+            win.close()
+            app.processEvents()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,11 +1,82 @@
 """Reusable PySide6 widgets and background WorkerThread for RB4DX Builder GUI."""
 from pathlib import Path
 import threading
-from PySide6.QtCore import Qt, QThread, Signal
+import time
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton,
     QSizePolicy, QVBoxLayout, QWidget,
 )
+from ..common import ROOT
+
+MIB = 1024 ** 2
+GIB = 1024 ** 3
+
+
+def format_elapsed(seconds: float) -> str:
+    """Format non-negative elapsed seconds as mm:ss."""
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    return f'{mins:02d}:{secs:02d}'
+
+
+def format_byte_size(num_bytes: int) -> str:
+    """Format byte size cleanly in GiB (>= 1 GiB) or MiB (< 1 GiB)."""
+    val = max(0, int(num_bytes))
+    if val >= GIB:
+        return f'{val / GIB:.2f} GiB'
+    return f'{val / MIB:.1f} MiB'
+
+
+def format_telemetry_text(elapsed_seconds: float, output_pkg_bytes: int | None = None) -> str:
+    """Format compact live telemetry label: 'Elapsed 01:42' or 'Elapsed 01:42 · Output 4.82 GiB'."""
+    base = f'Elapsed {format_elapsed(elapsed_seconds)}'
+    if output_pkg_bytes is not None and output_pkg_bytes > 0:
+        return f'{base} · Output {format_byte_size(output_pkg_bytes)}'
+    return base
+
+
+def find_active_output_pkg_size(work_root=None, *, since_timestamp: float = 0.0) -> int | None:
+    """Fast bounded poll for an actively written .pkg under .work/<run>/{out,packaging,pkg-tmp,output}."""
+    base = Path(work_root) if work_root is not None else (ROOT / '.work')
+    if not base.is_dir():
+        return None
+    cutoff = max(0.0, float(since_timestamp) - 1.0)
+    best_mtime = -1.0
+    best_size = None
+
+    def _scan_dir(directory: Path):
+        nonlocal best_mtime, best_size
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            return
+        for item in entries:
+            if item.suffix.lower() != '.pkg':
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            if st.st_size > 0 and st.st_mtime >= cutoff:
+                if st.st_mtime > best_mtime or (st.st_mtime == best_mtime and (best_size is None or st.st_size > best_size)):
+                    best_mtime = st.st_mtime
+                    best_size = st.st_size
+
+    _scan_dir(base)
+    try:
+        children = list(base.iterdir())
+    except OSError:
+        children = []
+    for run_dir in children:
+        if not run_dir.is_dir():
+            continue
+        _scan_dir(run_dir)
+        for sub_name in ('out', 'packaging', 'pkg-tmp', 'output'):
+            sub = run_dir / sub_name
+            if sub.is_dir():
+                _scan_dir(sub)
+    return best_size
 
 
 class WorkerThread(QThread):
@@ -160,12 +231,19 @@ class CollapsibleSection(QWidget):
 
 
 class CollapsibleLogDrawer(QWidget):
-    """Persistent single-line status + progress bar with collapsed-by-default live log drawer."""
+    """Persistent single-line status + live telemetry + progress bar with collapsed-by-default log drawer."""
     toggled = Signal(bool)
 
     def __init__(self, expanded=False, parent=None):
         super().__init__(parent)
         self._expanded = bool(expanded)
+        self._run_started_mono = None
+        self._run_started_wall = 0.0
+        self._work_root = None
+        self._telemetry_timer = QTimer(self)
+        self._telemetry_timer.setInterval(1000)
+        self._telemetry_timer.timeout.connect(self._tick_telemetry)
+
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 4, 0, 0)
         root.setSpacing(6)
@@ -181,6 +259,14 @@ class CollapsibleLogDrawer(QWidget):
         self.status_label.setStyleSheet('color: #cbd5e1; font-weight: 600;')
         self.status_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         bar.addWidget(self.status_label)
+
+        self.telemetry_label = QLabel('')
+        self.telemetry_label.setStyleSheet(
+            'color: #fdba74; font-family: "Cascadia Code", "Consolas", monospace; '
+            'font-size: 11px; font-weight: 600;'
+        )
+        self.telemetry_label.setVisible(False)
+        bar.addWidget(self.telemetry_label)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -202,6 +288,32 @@ class CollapsibleLogDrawer(QWidget):
         self.log_view.setMaximumHeight(200)
         root.addWidget(self.log_view)
         self.set_expanded(self._expanded)
+
+    def start_activity(self, work_root=None):
+        """Start the 1-second elapsed timer and live output PKG size telemetry."""
+        self._work_root = Path(work_root) if work_root is not None else (ROOT / '.work')
+        self._run_started_mono = time.monotonic()
+        self._run_started_wall = time.time()
+        self.telemetry_label.setText(format_telemetry_text(0.0, None))
+        self.telemetry_label.setVisible(True)
+        self._telemetry_timer.start()
+
+    def _tick_telemetry(self):
+        if self._run_started_mono is None:
+            return
+        elapsed = time.monotonic() - self._run_started_mono
+        pkg_size = find_active_output_pkg_size(self._work_root, since_timestamp=self._run_started_wall)
+        self.telemetry_label.setText(format_telemetry_text(elapsed, pkg_size))
+
+    def stop_activity(self):
+        """Stop the telemetry timer while preserving the final elapsed duration."""
+        self._telemetry_timer.stop()
+        if self._run_started_mono is not None:
+            elapsed = time.monotonic() - self._run_started_mono
+            pkg_size = find_active_output_pkg_size(self._work_root, since_timestamp=self._run_started_wall)
+            self.telemetry_label.setText(format_telemetry_text(elapsed, pkg_size))
+            self.telemetry_label.setVisible(True)
+        self._run_started_mono = None
 
     def is_expanded(self):
         return self._expanded
@@ -246,6 +358,10 @@ class CollapsibleLogDrawer(QWidget):
             self.status_label.setText(label)
 
     def set_idle(self, message='Ready.'):
+        self._telemetry_timer.stop()
+        self._run_started_mono = None
+        self.telemetry_label.clear()
+        self.telemetry_label.setVisible(False)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat('Idle')

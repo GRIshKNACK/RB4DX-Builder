@@ -4,7 +4,7 @@ import base64
 from PySide6.QtCore import QByteArray, QRect, Qt
 from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QMainWindow, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QTabWidget, QVBoxLayout, QWidget,
 )
 from ..common import BUNDLE_ROOT, ROOT
 from . import GUI_VERSION
@@ -67,6 +67,7 @@ class MainWindow(QMainWindow):
         self._app_root = Path(app_root) if app_root is not None else None
         self._dotnet_detector = dotnet_detector
         self._setup_runner = setup_runner
+        self._active_workers = 0
         self.settings = load_settings(settings_path) if settings_path else load_settings()
         if self._app_root is not None and not (settings_path and Path(settings_path).is_file()):
             self.settings['last_packager'] = str(self._app_root / 'inputs/tools/orbis-pub-cmd.exe')
@@ -86,7 +87,7 @@ class MainWindow(QMainWindow):
         self._banner_pixmap = load_trimmed_banner_pixmap()
         self.banner_frame = QFrame()
         self.banner_frame.setStyleSheet(
-            'QFrame { background-color: #000000; border: 1px solid #1e293b; border-radius: 8px; }'
+            'QFrame { background-color: #000000; border: 1px solid #242f45; border-radius: 8px; }'
         )
         banner_layout = QHBoxLayout(self.banner_frame)
         banner_layout.setContentsMargins(14, 6, 14, 6)
@@ -144,10 +145,12 @@ class MainWindow(QMainWindow):
             tab.status_message.connect(self.log_drawer.status_label.setText)
             tab.error_message.connect(self.log_drawer.append_error)
             tab.progress_changed.connect(self.log_drawer.set_progress)
+            tab.busy_changed.connect(self._on_worker_busy_changed)
 
         self.dlc_tab.log_message.connect(self.log_drawer.append_log)
         self.dlc_tab.error_message.connect(self.log_drawer.append_error)
         self.dlc_tab.progress_changed.connect(self.log_drawer.set_progress)
+        self.dlc_tab.busy_changed.connect(self._on_worker_busy_changed)
 
         self.utilities_tab.log_message.connect(self.log_drawer.append_log)
         self.utilities_tab.error_message.connect(self.log_drawer.append_error)
@@ -167,6 +170,24 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_banner_pixmap()
+
+    def _on_worker_busy_changed(self, busy):
+        if busy:
+            self._active_workers += 1
+            if self._active_workers == 1:
+                work_root = (self._app_root or ROOT) / '.work'
+                self.log_drawer.start_activity(work_root=work_root)
+        else:
+            if self._active_workers > 0:
+                self._active_workers -= 1
+            if self._active_workers == 0:
+                self.log_drawer.stop_activity()
+                self.notify_build_completed()
+
+    def notify_build_completed(self):
+        """Flash the Windows taskbar button once when a build finishes while unfocused."""
+        if not self.isActiveWindow():
+            QApplication.alert(self, 0)
 
     def _on_byo_packager_imported(self, installed_path):
         self.settings['last_packager'] = installed_path

@@ -1,9 +1,11 @@
-"""Generate banner.png-styled Windows .ico and .png icons for RB4DX PKGDX.
+"""Generate banner.png-styled Windows .ico, .png, and Inno Setup 24-bit .bmp branding assets.
 
 Derives pixel-authentic RB4DX and PKGDX wordmarks directly from docs/images/banner.png
 and outputs:
   - docs/images/app-icon.png (512x512 high-res PNG for Qt / docs)
   - docs/images/app-icon.ico (multi-resolution Windows ICO: 16..256px for EXE & Installer)
+  - docs/images/installer-sidebar.bmp (164x314 24-bit BMP for Inno Setup WizardImageFile)
+  - docs/images/installer-small.bmp (58x58 24-bit BMP for Inno Setup WizardSmallImageFile)
 """
 from collections import deque
 from pathlib import Path
@@ -18,6 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 BANNER_PATH = REPO_ROOT / 'docs/images/banner.png'
 OUT_PNG = REPO_ROOT / 'docs/images/app-icon.png'
 OUT_ICO = REPO_ROOT / 'docs/images/app-icon.ico'
+OUT_SIDEBAR_BMP = REPO_ROOT / 'docs/images/installer-sidebar.bmp'
+OUT_SMALL_BMP = REPO_ROOT / 'docs/images/installer-small.bmp'
 ICO_SIZES = (256, 128, 64, 48, 32, 24, 16)
 
 
@@ -254,7 +258,137 @@ def write_ico(master_img: QImage, out_ico: Path, sizes=ICO_SIZES) -> None:
     out_ico.write_bytes(header + bytes(directory) + bytes(payload))
 
 
-def generate_icons(banner_path: Path = BANNER_PATH, out_png: Path = OUT_PNG, out_ico: Path = OUT_ICO) -> None:
+def _extract_subtitle_line(banner: QImage, x0: int, x1: int, y0: int = 965, y1: int = 1048) -> QImage:
+    """Extract a crisp transparent subtitle crop from banner.png (font-independent)."""
+    crop = banner.copy(QRect(x0, y0, x1 - x0 + 1, y1 - y0 + 1)).convertToFormat(QImage.Format_ARGB32)
+    w, h = crop.width(), crop.height()
+    min_x, min_y, max_x, max_y = w, h, -1, -1
+    for ly in range(h):
+        for lx in range(w):
+            c = crop.pixelColor(lx, ly)
+            lum = max(c.red(), c.green(), c.blue())
+            if lum < 18:
+                crop.setPixelColor(lx, ly, QColor(0, 0, 0, 0))
+            else:
+                alpha = int(min(255, (lum - 14) * 3))
+                # Brighten slightly for high legibility on dark obsidian installer sidebar
+                r = min(255, int(c.red() * 1.35 + 45))
+                g = min(255, int(c.green() * 1.35 + 55))
+                b = min(255, int(c.blue() * 1.25 + 65))
+                crop.setPixelColor(lx, ly, QColor(r, g, b, alpha))
+                if alpha > 24:
+                    if lx < min_x:
+                        min_x = lx
+                    if lx > max_x:
+                        max_x = lx
+                    if ly < min_y:
+                        min_y = ly
+                    if ly > max_y:
+                        max_y = ly
+    if max_x < min_x or max_y < min_y:
+        return QImage()
+    return crop.copy(QRect(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+
+
+def render_installer_sidebar(
+    app_icon: QImage,
+    subtitle_line1: QImage | None = None,
+    subtitle_line2: QImage | None = None,
+    width: int = 164,
+    height: int = 314,
+) -> QImage:
+    """Render 164x314 24-bit Inno Setup WizardImageFile vertical banner matching banner.png."""
+    canvas = QImage(width, height, QImage.Format_RGB888)
+    canvas.fill(QColor('#080b12'))
+
+    p = QPainter(canvas)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+    # Dark obsidian vertical backdrop
+    bg = QLinearGradient(QPointF(0, 0), QPointF(width, height))
+    bg.setColorAt(0.0, QColor('#0a0d16'))
+    bg.setColorAt(0.55, QColor('#06080e'))
+    bg.setColorAt(1.0, QColor('#0b1326'))
+    p.fillRect(0, 0, width, height, bg)
+
+    # Warm orange/crimson glow behind upper emblem + electric blue glow below
+    warm = QRadialGradient(QPointF(width * 0.48, height * 0.32), width * 0.85)
+    warm.setColorAt(0.0, QColor(249, 115, 22, 68))
+    warm.setColorAt(0.5, QColor(225, 29, 72, 28))
+    warm.setColorAt(1.0, QColor(0, 0, 0, 0))
+    p.fillRect(0, 0, width, height, warm)
+
+    cool = QRadialGradient(QPointF(width * 0.56, height * 0.72), width * 0.90)
+    cool.setColorAt(0.0, QColor(37, 99, 235, 78))
+    cool.setColorAt(0.55, QColor(79, 70, 229, 28))
+    cool.setColorAt(1.0, QColor(0, 0, 0, 0))
+    p.fillRect(0, 0, width, height, cool)
+
+    # Sleek left gradient accent strip (orange -> crimson -> indigo -> electric blue)
+    strip = QLinearGradient(QPointF(0, 0), QPointF(0, height))
+    strip.setColorAt(0.0, QColor('#fb923c'))
+    strip.setColorAt(0.35, QColor('#e11d48'))
+    strip.setColorAt(0.70, QColor('#6366f1'))
+    strip.setColorAt(1.0, QColor('#2563eb'))
+    p.fillRect(QRectF(0, 0, 5, height), strip)
+
+    # Subtle right divider hairline
+    p.fillRect(QRectF(width - 1, 0, 1, height), QColor('#242f45'))
+
+    # Centered banner-styled app badge in upper half
+    icon_sz = 118
+    icon_x = (width - icon_sz) / 2.0 + 2
+    icon_y = 54.0
+    p.drawImage(QRectF(icon_x, icon_y, icon_sz, icon_sz), app_icon)
+
+    # Subtle horizontal gradient accent rule below emblem
+    rule_w = 104.0
+    rule_x = (width - rule_w) / 2.0 + 2
+    rule_y = icon_y + icon_sz + 22.0
+    rule_grad = QLinearGradient(QPointF(rule_x, rule_y), QPointF(rule_x + rule_w, rule_y))
+    rule_grad.setColorAt(0.0, QColor('#fb923c'))
+    rule_grad.setColorAt(0.5, QColor('#e11d48'))
+    rule_grad.setColorAt(1.0, QColor('#2563eb'))
+    p.fillRect(QRectF(rule_x, rule_y, rule_w, 2.5), rule_grad)
+
+    # Authentic subtitle lines extracted from banner.png (works identically headless/offscreen)
+    cur_y = rule_y + 16.0
+    max_sub_w = width - 26.0
+    for sub in (subtitle_line1, subtitle_line2):
+        if sub is not None and not sub.isNull():
+            scale = min(max_sub_w / sub.width(), 14.0 / sub.height())
+            sw = sub.width() * scale
+            sh = sub.height() * scale
+            sx = (width - sw) / 2.0 + 2
+            p.drawImage(QRectF(sx, cur_y, sw, sh), sub)
+            cur_y += sh + 8.0
+
+    p.end()
+    return canvas.convertToFormat(QImage.Format_RGB888)
+
+
+def render_installer_small(app_icon: QImage, size: int = 58) -> QImage:
+    """Render 58x58 24-bit Inno Setup WizardSmallImageFile icon on dark obsidian backdrop."""
+    canvas = QImage(size, size, QImage.Format_RGB888)
+    canvas.fill(QColor('#0a0d13'))
+
+    p = QPainter(canvas)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    pad = 2.0
+    p.drawImage(QRectF(pad, pad, size - 2 * pad, size - 2 * pad), app_icon)
+    p.end()
+    return canvas.convertToFormat(QImage.Format_RGB888)
+
+
+def generate_icons(
+    banner_path: Path = BANNER_PATH,
+    out_png: Path = OUT_PNG,
+    out_ico: Path = OUT_ICO,
+    out_sidebar_bmp: Path = OUT_SIDEBAR_BMP,
+    out_small_bmp: Path = OUT_SMALL_BMP,
+) -> None:
     banner = QImage(str(banner_path))
     if banner.isNull():
         raise RuntimeError(f'Could not load banner image: {banner_path}')
@@ -266,7 +400,16 @@ def generate_icons(banner_path: Path = BANNER_PATH, out_png: Path = OUT_PNG, out
         raise RuntimeError(f'Failed to write {out_png}')
     write_ico(master, out_ico)
 
+    sub1 = _extract_subtitle_line(banner, 550, 1230)
+    sub2 = _extract_subtitle_line(banner, 1315, 2150)
+    sidebar = render_installer_sidebar(master, sub1, sub2)
+    if not sidebar.save(str(out_sidebar_bmp), 'BMP'):
+        raise RuntimeError(f'Failed to write {out_sidebar_bmp}')
+    small = render_installer_small(master)
+    if not small.save(str(out_small_bmp), 'BMP'):
+        raise RuntimeError(f'Failed to write {out_small_bmp}')
+
 
 if __name__ == '__main__':
     generate_icons()
-    print(f'Generated {OUT_PNG} and {OUT_ICO}')
+    print(f'Generated {OUT_PNG}, {OUT_ICO}, {OUT_SIDEBAR_BMP}, and {OUT_SMALL_BMP}')

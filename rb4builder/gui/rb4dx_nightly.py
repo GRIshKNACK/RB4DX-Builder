@@ -242,7 +242,7 @@ def download_nightly_rb4dx_to_inputs(
                         progress_cb(0, 0, f'Downloading {asset.name} ({downloaded / (1024**2):.1f} MiB)...')
 
         if progress_cb:
-            progress_cb(1, 1, 'Verifying downloaded ZIP archive...')
+            progress_cb(0, 0, 'Verifying downloaded ZIP archive...')
         if not zipfile.is_zipfile(part):
             raise RuntimeError(
                 'Downloaded file is not a valid ZIP archive. '

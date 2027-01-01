@@ -430,7 +430,7 @@ class CollapsibleLogDrawer(QWidget):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFixedWidth(210)
-        self.progress_bar.setFormat('Idle')
+        self.progress_bar.setFormat('Ready')
         bar.addWidget(self.progress_bar)
 
         self.copy_diag_btn = QPushButton('Copy Diagnostics')
@@ -457,6 +457,7 @@ class CollapsibleLogDrawer(QWidget):
         self._work_root = Path(work_root) if work_root is not None else (ROOT / '.work')
         self._run_started_mono = time.monotonic()
         self._run_started_wall = time.time()
+        self.status_label.setStyleSheet('color: #cbd5e1; font-weight: 600;')
         self.telemetry_label.setText(format_telemetry_text(0.0, None))
         self.telemetry_label.setVisible(True)
         self._telemetry_timer.start()
@@ -508,6 +509,8 @@ class CollapsibleLogDrawer(QWidget):
 
     def clear(self):
         self.log_view.clear()
+        if self._run_started_mono is None:
+            self.set_idle_state('Ready', 'Ready.')
 
     def copy_diagnostics_to_clipboard(self):
         """Copy scrubbed diagnostics summary + recent log tail to clipboard with brief feedback."""
@@ -525,22 +528,59 @@ class CollapsibleLogDrawer(QWidget):
         return payload
 
     def set_progress(self, current, total, label=''):
+        self.status_label.setStyleSheet('color: #cbd5e1; font-weight: 600;')
         if total and total > 0:
             pct = max(0, min(100, int(round(current * 100 / total))))
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(pct)
-            self.progress_bar.setFormat(f'{current}/{total} ({pct}%)')
+            if total == 1 or total >= 100:
+                self.progress_bar.setFormat('%p%')
+            else:
+                self.progress_bar.setFormat(f'{current}/{total} ({pct}%)')
         else:
             self.progress_bar.setRange(0, 0)
+            self.progress_bar.setFormat('Working...')
         if label:
             self.status_label.setText(label)
 
-    def set_idle(self, message='Ready.'):
+    def set_completed_state(self, label: str = 'Ready', status_text: str | None = None):
+        """Display a clean human-readable completion label instead of 'X/X (100%)'."""
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100)
+        self.progress_bar.setFormat(str(label or 'Ready'))
+        self.status_label.setStyleSheet('color: #cbd5e1; font-weight: 600;')
+        if status_text:
+            self.status_label.setText(status_text)
+
+    def set_failed_state(self, label: str = 'Failed', status_text: str | None = None):
+        """Display a clean failure label on the progress bar."""
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat(str(label or 'Failed'))
+        if status_text:
+            self.status_label.setStyleSheet('color: #fca5a5; font-weight: 600;')
+            self.status_label.setText(status_text)
+
+    def set_canceled_state(self, label: str = 'Canceled', status_text: str | None = None):
+        """Display a clean canceled label on the progress bar."""
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setFormat(str(label or 'Canceled'))
+        self.status_label.setStyleSheet('color: #cbd5e1; font-weight: 600;')
+        if status_text:
+            self.status_label.setText(status_text)
+
+    def set_idle_state(self, label: str = 'Ready', message: str = 'Ready.'):
+        """Reset progress bar to idle/ready (value 0) and clear any stale Elapsed telemetry."""
         self._telemetry_timer.stop()
         self._run_started_mono = None
         self.telemetry_label.clear()
         self.telemetry_label.setVisible(False)
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setFormat('Idle')
+        self.progress_bar.setFormat(str(label or 'Ready'))
+        self.status_label.setStyleSheet('color: #cbd5e1; font-weight: 600;')
         self.status_label.setText(message)
+
+    def set_idle(self, message='Ready.'):
+        self.set_idle_state('Ready', message)

@@ -146,6 +146,7 @@ class MainWindow(QMainWindow):
         self.byo_card.status_message.connect(self.log_drawer.status_label.setText)
         self.byo_card.error_message.connect(self.log_drawer.append_error)
         self.byo_card.progress_changed.connect(self.log_drawer.set_progress)
+        self.byo_card.task_state_changed.connect(self._on_task_state_changed)
         self.updater_tab.packager_edit.textChanged.connect(
             lambda txt: self.byo_card.refresh_visibility(configured_path=txt.strip())
         )
@@ -158,11 +159,14 @@ class MainWindow(QMainWindow):
             tab.status_message.connect(self.log_drawer.status_label.setText)
             tab.error_message.connect(self.log_drawer.append_error)
             tab.progress_changed.connect(self.log_drawer.set_progress)
+            tab.task_state_changed.connect(self._on_task_state_changed)
             tab.busy_changed.connect(self._on_worker_busy_changed)
 
         self.dlc_tab.log_message.connect(self.log_drawer.append_log)
+        self.dlc_tab.status_message.connect(self.log_drawer.status_label.setText)
         self.dlc_tab.error_message.connect(self.log_drawer.append_error)
         self.dlc_tab.progress_changed.connect(self.log_drawer.set_progress)
+        self.dlc_tab.task_state_changed.connect(self._on_task_state_changed)
         self.dlc_tab.busy_changed.connect(self._on_worker_busy_changed)
         self.dlc_tab.settings_changed.connect(self.persist_settings)
 
@@ -170,12 +174,15 @@ class MainWindow(QMainWindow):
         self.lan_tab.status_message.connect(self.log_drawer.status_label.setText)
         self.lan_tab.error_message.connect(self.log_drawer.append_error)
         self.lan_tab.progress_changed.connect(self.log_drawer.set_progress)
+        self.lan_tab.task_state_changed.connect(self._on_task_state_changed)
         self.lan_tab.busy_changed.connect(self._on_worker_busy_changed)
         self.lan_tab.settings_changed.connect(self.persist_settings)
 
         self.utilities_tab.log_message.connect(self.log_drawer.append_log)
+        self.utilities_tab.status_message.connect(self.log_drawer.status_label.setText)
         self.utilities_tab.error_message.connect(self.log_drawer.append_error)
         self.utilities_tab.progress_changed.connect(self.log_drawer.set_progress)
+        self.utilities_tab.task_state_changed.connect(self._on_task_state_changed)
         self.utilities_tab.busy_changed.connect(self._on_worker_busy_changed)
 
         self._restore_geometry()
@@ -193,6 +200,16 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_banner_pixmap()
+
+    def _on_task_state_changed(self, kind, label):
+        if kind == 'completed':
+            self.log_drawer.set_completed_state(label)
+        elif kind == 'failed':
+            self.log_drawer.set_failed_state(label)
+        elif kind == 'canceled':
+            self.log_drawer.set_canceled_state(label)
+        else:
+            self.log_drawer.set_idle_state(label)
 
     def _on_worker_busy_changed(self, busy):
         if busy:

@@ -135,10 +135,10 @@ def _download_file_verified(url, dest_path, expected_sha256, *, label='Download'
                         pct = min(100, int((downloaded * 100) // total))
                         _log(
                             f'[{label}] {downloaded / (1024 ** 2):.1f} / {total / (1024 ** 2):.1f} MB '
-                            f'({pct}%) · {speed:.1f} MB/s'
+                            f'({pct}%) | {speed:.1f} MB/s'
                         )
                     else:
-                        _log(f'[{label}] {downloaded / (1024 ** 2):.1f} MB · {speed:.1f} MB/s')
+                        _log(f'[{label}] {downloaded / (1024 ** 2):.1f} MB | {speed:.1f} MB/s')
                     last_report = now
 
         actual = hasher.hexdigest()
@@ -151,7 +151,7 @@ def _download_file_verified(url, dest_path, expected_sha256, *, label='Download'
         partial.replace(dest)
         elapsed = max(0.05, time.monotonic() - started)
         speed = (downloaded / (1024 ** 2)) / elapsed
-        _log(f'[{label}] Downloaded {downloaded / (1024 ** 2):.1f} MB in {elapsed:.1f}s ({speed:.1f} MB/s) — SHA-256 OK.')
+        _log(f'[{label}] Downloaded {downloaded / (1024 ** 2):.1f} MB in {elapsed:.1f}s ({speed:.1f} MB/s) | SHA-256 OK.')
         return dest
     except Exception:
         partial.unlink(missing_ok=True)
@@ -345,7 +345,7 @@ def setup_llvm(
 
     # Tier 1: System LLVM 18.x reuse (skipped in portable mode so the folder stays 100% self-contained)
     if allow_system_llvm and portable:
-        _log('[LLVM] Portable mode active — skipping host system LLVM reuse to keep toolchain self-contained.')
+        _log('[LLVM] Portable mode active | skipping host system LLVM reuse to keep toolchain self-contained.')
     elif allow_system_llvm:
         detector = system_detector or detect_system_llvm_18
         detected = detector()

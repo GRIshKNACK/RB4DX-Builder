@@ -31,6 +31,7 @@ class UpdaterTab(QWidget):
     status_message = Signal(str)
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
+    task_state_changed = Signal(str, str)
     busy_changed = Signal(bool)
     deluxe_source_changed = Signal(str, str)  # (path, nightly_badge_text)
 
@@ -554,6 +555,7 @@ class UpdaterTab(QWidget):
         self._set_deluxe(result.path, nightly_badge=result.badge_text, emit_sync=True)
         self.nightly_status_label.setText(result.badge_text)
         self.status_message.emit(result.badge_text)
+        self.task_state_changed.emit('completed', 'Nightly Ready')
 
     def _download_latest_nightly(self):
         if self.latest_ps4_asset is None or self._download_worker is not None or self._worker is not None:
@@ -571,14 +573,17 @@ class UpdaterTab(QWidget):
     def _on_nightly_downloaded(self, entry):
         self._set_deluxe(entry['path'], nightly_badge=f"{entry['name']} · Nightly updated", emit_sync=True)
         self.log_message.emit(f"Downloaded {entry['name']} (SHA-256: {entry['sha256']})")
-        self.progress_changed.emit(1, 1, f"Downloaded {entry['name']}")
+        self.status_message.emit(f"Downloaded {entry['name']}")
+        self.task_state_changed.emit('completed', 'Nightly Ready')
 
     def _on_download_failed(self, err):
-        if 'cancelled' in str(err).lower():
-            self.log_message.emit('RB4DX Nightly download cancelled.')
-            self.status_message.emit('Nightly download cancelled.')
+        if 'cancel' in str(err).lower():
+            self.log_message.emit('RB4DX Nightly download canceled.')
+            self.status_message.emit('Nightly download canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
             return
         self.error_message.emit(f'Nightly download failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
         QMessageBox.warning(self, 'RB4DX Nightly Download Failed', str(err))
 
     def _handle_worker_log(self, line):
@@ -666,11 +671,18 @@ class UpdaterTab(QWidget):
         self.last_output_dir = Path(dest)
         self.open_out_btn.setEnabled(self.last_output_dir.exists())
         warn_suffix = f' ({len(self._build_warnings)} warning(s))' if self._build_warnings else ''
-        self.progress_changed.emit(1, 1, f'Update complete: {self.last_output_dir.name}{warn_suffix}')
+        self.status_message.emit(f'Update complete: {self.last_output_dir.name}{warn_suffix}')
+        self.task_state_changed.emit('completed', 'Build Complete')
         self._refresh_eboot_cache_label()
 
     def _on_build_failed(self, err):
+        if 'cancel' in str(err).lower():
+            self.log_message.emit('RB4DX update canceled.')
+            self.status_message.emit('RB4DX update canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
+            return
         self.error_message.emit(f'RB4DX update failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
         QMessageBox.critical(self, 'Update Failed', str(err))
 
     def _on_build_finished(self):

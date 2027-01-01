@@ -21,8 +21,10 @@ from .widgets import DropZoneFrame, WorkerThread
 
 class DlcMergerTab(QWidget):
     log_message = Signal(str)
+    status_message = Signal(str)
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
+    task_state_changed = Signal(str, str)
     busy_changed = Signal(bool)
     settings_changed = Signal()
 
@@ -233,17 +235,23 @@ class DlcMergerTab(QWidget):
         self._inspect_worker = WorkerThread(_task)
         self._inspect_worker.progress.connect(self.progress_changed.emit)
         self._inspect_worker.succeeded.connect(self._on_inspected)
-        self._inspect_worker.failed.connect(lambda e: self.error_message.emit(f'DLC scan failed: {e}'))
+        self._inspect_worker.failed.connect(self._on_inspect_failed)
         self._inspect_worker.finished.connect(self._clear_inspect_worker)
         self._inspect_worker.start()
 
     def _clear_inspect_worker(self):
         self._inspect_worker = None
 
+    def _on_inspect_failed(self, err):
+        self.error_message.emit(f'DLC scan failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
+
     def _on_inspected(self, new_items):
         self.items.extend(new_items)
         resolve_dlc_duplicates(self.items)
         self._refresh_table()
+        self.status_message.emit(f'Scanned {len(new_items)} DLC PKG(s).')
+        self.task_state_changed.emit('completed', 'Ready')
 
     def _apply_filter(self, _text=None):
         """Hide non-matching rows in the view without altering underlying items or check states."""
@@ -438,10 +446,17 @@ class DlcMergerTab(QWidget):
             self.cid_edit.setText(next_cid)
             self.settings_changed.emit()
             self.log_message.emit(f'Content ID advanced for next DLC pack: {next_cid}')
-        self.progress_changed.emit(1, 1, f'Merged {len(outputs)} DLC PKG(s)')
+        self.status_message.emit(f'Merged {len(outputs)} DLC PKG(s)')
+        self.task_state_changed.emit('completed', 'Build Complete')
 
     def _on_merge_failed(self, err):
+        if 'cancel' in str(err).lower():
+            self.log_message.emit('DLC merge canceled.')
+            self.status_message.emit('DLC merge canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
+            return
         self.error_message.emit(f'DLC merge failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
         QMessageBox.critical(self, 'DLC Merge Failed', str(err))
 
     def _on_merge_finished(self):

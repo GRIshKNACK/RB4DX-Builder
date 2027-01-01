@@ -92,6 +92,7 @@ class GameMergerTab(QWidget):
     status_message = Signal(str)
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
+    task_state_changed = Signal(str, str)
     busy_changed = Signal(bool)
     deluxe_source_changed = Signal(str, str)  # (path, nightly_badge_text)
 
@@ -376,13 +377,16 @@ class GameMergerTab(QWidget):
     def _on_nightly_done(self, result):
         self._set_deluxe(result.path, nightly_badge=result.badge_text, emit_sync=True)
         self.status_message.emit(result.badge_text)
+        self.task_state_changed.emit('completed', 'Nightly Ready')
 
     def _on_nightly_failed(self, err):
-        if 'cancelled' in str(err).lower():
-            self.log_message.emit('RB4DX Nightly download cancelled.')
-            self.status_message.emit('Nightly download cancelled.')
+        if 'cancel' in str(err).lower():
+            self.log_message.emit('RB4DX Nightly download canceled.')
+            self.status_message.emit('Nightly download canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
             return
         self.error_message.emit(f'Nightly download failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
         QMessageBox.warning(self, 'RB4DX Nightly Download Failed', str(err))
 
     def _on_nightly_finished(self):
@@ -509,10 +513,17 @@ class GameMergerTab(QWidget):
         self.last_output_dir = Path(dest)
         self.open_out_btn.setEnabled(self.last_output_dir.exists())
         warn_suffix = f' ({len(self._build_warnings)} warning(s))' if self._build_warnings else ''
-        self.progress_changed.emit(1, 1, f'Merged: {self.last_output_dir.name}{warn_suffix}')
+        self.status_message.emit(f'Merged: {self.last_output_dir.name}{warn_suffix}')
+        self.task_state_changed.emit('completed', 'Build Complete')
 
     def _on_failed(self, err):
+        if 'cancel' in str(err).lower():
+            self.log_message.emit('Game merge canceled.')
+            self.status_message.emit('Game merge canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
+            return
         self.error_message.emit(f'Game merge failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
         QMessageBox.critical(self, 'Merge Failed', str(err))
 
     def _on_finished(self):

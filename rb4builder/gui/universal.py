@@ -112,12 +112,15 @@ def _load_core_module(name, rel_path):
 
 
 def _stream_subprocess(args, *, cwd=ROOT, env=None, log_cb=None, step_cb=None, cancel_check=None):
-    """Run a child process streaming stdout/stderr live and supporting cancellation."""
+    """Run a child process streaming stdout/stderr live as UTF-8 and supporting cancellation."""
     creation = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    child_env = dict(env) if env is not None else os.environ.copy()
+    child_env['PYTHONUTF8'] = '1'
+    child_env['PYTHONIOENCODING'] = 'utf-8'
     proc = subprocess.Popen(
         [str(a) for a in args],
         cwd=str(cwd),
-        env=env,
+        env=child_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

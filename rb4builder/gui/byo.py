@@ -299,6 +299,7 @@ class ByoToolsSetupCard(QFrame):
     status_message = Signal(str)
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
+    task_state_changed = Signal(str, str)
 
     def __init__(self, root=None, *, dotnet_detector=None, setup_runner=None, parent=None):
         super().__init__(parent)
@@ -455,10 +456,17 @@ class ByoToolsSetupCard(QFrame):
         self._setup_succeeded = True
         self.log_message.emit('Native first-time setup completed successfully.')
         self.status_message.emit('Native toolchain cache ready.')
+        self.task_state_changed.emit('completed', 'Toolkit Ready')
 
     def _on_setup_failed(self, err):
         self._setup_succeeded = False
+        if 'cancel' in str(err).lower():
+            self.log_message.emit('First-time setup canceled.')
+            self.status_message.emit('First-time setup canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
+            return
         self.error_message.emit(f'First-time setup failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
         QMessageBox.critical(self, 'First-Time Setup Failed', str(err))
 
     def _on_setup_finished(self):

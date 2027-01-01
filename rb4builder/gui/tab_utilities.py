@@ -25,8 +25,10 @@ from .widgets import (
 
 class UtilitiesTab(QWidget):
     log_message = Signal(str)
+    status_message = Signal(str)
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
+    task_state_changed = Signal(str, str)
     busy_changed = Signal(bool)
 
     def __init__(self, settings, *, app_root=None, update_fetcher=None, parent=None):
@@ -438,11 +440,18 @@ class UtilitiesTab(QWidget):
     def _on_hash_done(self, digest):
         self.computed_sha256 = digest
         self.sha_value_label.setText(digest)
+        self.status_message.emit('SHA-256 computed.')
+        self.task_state_changed.emit('completed', 'Complete')
         self.refresh_packager_availability()
 
     def _on_hash_failed(self, err):
         self.sha_value_label.setText('')
+        if 'cancel' in str(err).lower():
+            self.status_message.emit('SHA-256 canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
+            return
         self.error_message.emit(f'SHA-256 error: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
 
     def _clear_hash_worker(self):
         self._hash_worker = None
@@ -500,13 +509,22 @@ class UtilitiesTab(QWidget):
         if result.ok:
             self.verify_status_badge.set_state('ok', 'PASS · Integrity OK', result.summary)
             self.log_message.emit(f'PKG integrity verified: {self.inspected_pkg_path.name}')
+            self.status_message.emit(f'Verified: {self.inspected_pkg_path.name}')
+            self.task_state_changed.emit('completed', 'Verified')
         else:
             self.verify_status_badge.set_state('block', 'FAIL · Corrupt / Error', result.output)
             self.error_message.emit(f'PKG integrity check failed: {result.output}')
+            self.task_state_changed.emit('failed', 'Failed')
 
     def _on_verify_failed(self, err):
+        if 'cancel' in str(err).lower():
+            self.verify_status_badge.set_state('idle', 'Canceled')
+            self.status_message.emit('PKG verify canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
+            return
         self.verify_status_badge.set_state('block', 'FAIL · Verify Error', str(err))
         self.error_message.emit(f'PKG verify error: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
 
     def _clear_verify_worker(self):
         self._verify_worker = None

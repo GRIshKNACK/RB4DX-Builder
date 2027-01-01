@@ -2264,6 +2264,201 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             win2.close()
             app.processEvents()
 
+    def test_footer_progress_bar_completion_states_clear_reset_and_ascii_setup_logs(self):
+        import hashlib
+        import io
+        import os
+        import sys
+        import time
+        import zipfile
+        from unittest.mock import patch
+        from rb4builder import setup as setup_mod
+        from rb4builder.gui import rb4dx_nightly as nightly_mod
+        from rb4builder.gui.lan_sender import FtpTransferResult
+        from rb4builder.gui.main_window import MainWindow
+        from rb4builder.gui.pkg_verifier import PkgVerifyResult
+        from rb4builder.gui.universal import _stream_subprocess
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+
+        app_root = self.tmp / 'progress-states-root'
+        app_root.mkdir()
+        settings_file = self.tmp / 'progress-states-settings.json'
+
+        def fake_setup_runner(root, log_cb=None, progress_cb=None, cancel_check=None):
+            if progress_cb:
+                progress_cb(3, 5, 'Preparing OpenOrbis SDK...')
+                progress_cb(5, 5, 'Native toolchain setup complete.')
+            cache = Path(root) / '.cache'
+            (cache / 'tools/pkgtool-win-x64').mkdir(parents=True, exist_ok=True)
+            (cache / 'tools/pkgtool-win-x64/PkgTool.Local.exe').write_bytes(b'MZ')
+            llvm_bin = cache / 'tools/llvm-18.1.8/bin'
+            llvm_bin.mkdir(parents=True, exist_ok=True)
+            for name in setup_mod.LLVM_REQUIRED_BINS:
+                (llvm_bin / name).write_bytes(b'MZ')
+            (cache / 'oo-sdk/include').mkdir(parents=True, exist_ok=True)
+            (cache / 'oo-sdk/include/stdio.h').write_text('// ok\n', encoding='utf-8')
+            (cache / 'oo-sdk/bin/windows').mkdir(parents=True, exist_ok=True)
+            (cache / 'oo-sdk/bin/windows/create-fself.exe').write_bytes(b'MZ')
+            (cache / 'setup.json').write_text('{"mode":"native-windows"}\n', encoding='utf-8')
+            return True
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, 'w') as zf:
+            zf.writestr('RB4DX/ps4/dx/menu.dta_dta_ps4', b'menu')
+        valid_zip_bytes = zip_buf.getvalue()
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.headers = {'Content-Length': str(len(data))}
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        rel_payload = {
+            'tag_name': 'nightly',
+            'name': 'Rock Band 4 Deluxe Nightly',
+            'assets': [{
+                'name': 'RB4DX-PS4.zip',
+                'size': len(valid_zip_bytes),
+                'updated_at': '2026-12-31T01:00:00Z',
+                'browser_download_url': 'https://example.invalid/RB4DX-PS4.zip',
+            }],
+        }
+
+        win = MainWindow(
+            settings_path=settings_file,
+            app_root=app_root,
+            dotnet_detector=lambda: '8.0.404',
+            setup_runner=fake_setup_runner,
+        )
+        try:
+            pb = win.log_drawer.progress_bar
+            self.assertEqual(pb.text(), 'Ready')
+
+            # 1. First-time setup finishes -> 'Toolkit Ready' (never stuck at '5/5 (100%)')
+            win.byo_card.start_first_time_setup()
+            deadline = time.monotonic() + 5.0
+            while win.byo_card._setup_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            self.assertEqual(pb.text(), 'Toolkit Ready')
+            self.assertNotIn('5/5', pb.text())
+
+            # 2. Single-step / byte-percentage progress uses clean '%p%' (never '0/1' or '42/100')
+            win.log_drawer.set_progress(42, 100, 'Downloading...')
+            self.assertEqual(pb.text(), '42%')
+            win.log_drawer.set_progress(500, 1000, 'Hashing...')
+            self.assertEqual(pb.text(), '50%')
+            win.log_drawer.set_progress(0, 1, 'Starting...')
+            self.assertEqual(pb.text(), '0%')
+
+            # 3. Nightly RB4DX download finishes -> 'Nightly Ready' (never '1/1 (100%)')
+            win.merger_tab._nightly_downloader = lambda **kw: nightly_mod.download_nightly_rb4dx_to_inputs(
+                app_root=kw['app_root'],
+                fetcher=lambda _u: rel_payload,
+                opener=lambda _u: _FakeResp(valid_zip_bytes),
+                log_cb=kw.get('log_cb'),
+                progress_cb=kw.get('progress_cb'),
+                cancel_check=kw.get('cancel_check'),
+            )
+            win.merger_tab.start_get_nightly()
+            deadline = time.monotonic() + 5.0
+            while win.merger_tab._nightly_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            self.assertEqual(pb.text(), 'Nightly Ready')
+            self.assertNotIn('1/1', pb.text())
+
+            # 4. Starting a subsequent multi-step job restores active numeric formatting
+            win.log_drawer.set_progress(2, 6, 'Extracting update...')
+            self.assertEqual(pb.text(), '2/6 (33%)')
+
+            # 5. Completion/failure/cancel transitions across all remaining tabs
+            out_dir = self.tmp / 'fake-out'
+            out_dir.mkdir()
+            win.merger_tab._on_done(out_dir)
+            self.assertEqual(pb.text(), 'Build Complete')
+
+            win.updater_tab._on_build_done(out_dir)
+            self.assertEqual(pb.text(), 'Build Complete')
+
+            win.dlc_tab._on_merge_done((out_dir, []))
+            self.assertEqual(pb.text(), 'Build Complete')
+
+            win.lan_tab._on_ftp_done(FtpTransferResult(
+                host='192.168.1.50', port=2121, remote_path='/data/pkg/a.pkg',
+                bytes_sent=1024, elapsed_seconds=1.0, avg_mb_per_s=1.0,
+            ))
+            self.assertEqual(pb.text(), 'Transfer Complete')
+
+            win.utilities_tab.inspected_pkg_path = self.tmp / 'sample.pkg'
+            win.utilities_tab._on_hash_done('a' * 64)
+            self.assertEqual(pb.text(), 'Complete')
+
+            win.utilities_tab._on_verify_done(PkgVerifyResult(ok=True, exit_code=0, output='OK', summary='OK'))
+            self.assertEqual(pb.text(), 'Verified')
+
+            win.lan_tab._on_ftp_failed('FTP upload cancelled by user.')
+            self.assertEqual(pb.text(), 'Canceled')
+
+            win.utilities_tab._on_verify_done(PkgVerifyResult(ok=False, exit_code=1, output='Corrupt', summary='Fail'))
+            self.assertEqual(pb.text(), 'Failed')
+
+            # 6. Clicking Clear resets progress bar to 'Ready' (value 0) and clears stale Elapsed label
+            win.log_drawer.start_activity(work_root=self.tmp)
+            win.log_drawer.stop_activity()
+            self.assertFalse(win.log_drawer.telemetry_label.isHidden())
+            self.assertIn('Elapsed', win.log_drawer.telemetry_label.text())
+            win.log_drawer.clear_btn.click()
+            self.assertEqual(pb.value(), 0)
+            self.assertEqual(pb.text(), 'Ready')
+            self.assertEqual(win.log_drawer.telemetry_label.text(), '')
+            self.assertTrue(win.log_drawer.telemetry_label.isHidden())
+            self.assertEqual(win.log_drawer.log_view.toPlainText(), '')
+        finally:
+            win.close()
+            app.processEvents()
+
+        # 7. setup.py progress logs use pure ASCII separators (zero non-ASCII mojibake)
+        captured_logs = []
+        payload = b'RB4DX_SETUP_TEST' * 64
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        dest_file = self.tmp / 'openorbis.tar.gz'
+        with patch.object(setup_mod, '_log', side_effect=captured_logs.append):
+            setup_mod._download_file_verified(
+                'https://example.invalid/openorbis.tar.gz',
+                dest_file,
+                expected_sha,
+                label='OpenOrbis v0.5.4',
+                opener=lambda _u: _FakeResp(payload),
+            )
+        self.assertTrue(captured_logs)
+        for line in captured_logs:
+            self.assertTrue(line.isascii(), f'Non-ASCII character in setup.py log: {line!r}')
+            self.assertNotIn('\ufffd', line)
+        self.assertTrue(any('| SHA-256 OK.' in line for line in captured_logs))
+
+        # 8. _stream_subprocess injects PYTHONUTF8=1 & PYTHONIOENCODING=utf-8 and decodes UTF-8 cleanly
+        streamed_lines = []
+        out = _stream_subprocess(
+            [
+                sys.executable,
+                '-c',
+                "import os; print(os.environ.get('PYTHONUTF8'), os.environ.get('PYTHONIOENCODING'), 'UTF8-OK | SHA-256 OK.')",
+            ],
+            cwd=self.tmp,
+            log_cb=streamed_lines.append,
+        )
+        self.assertIn('1 utf-8 UTF8-OK | SHA-256 OK.', out)
+        self.assertNotIn('\ufffd', out)
+
 
 if __name__ == '__main__':
     unittest.main()

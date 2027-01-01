@@ -23,6 +23,7 @@ class LanSenderTab(QWidget):
     status_message = Signal(str)
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
+    task_state_changed = Signal(str, str)
     busy_changed = Signal(bool)
     settings_changed = Signal()
 
@@ -526,16 +527,19 @@ class LanSenderTab(QWidget):
         self.ftp_badge.set_state('ok', 'FTP Complete', res.remote_path)
         self.ftp_stats_label.setText(msg)
         self.status_message.emit(f'FTP upload complete: {res.remote_path}')
+        self.task_state_changed.emit('completed', 'Transfer Complete')
 
     def _on_ftp_failed(self, err):
-        if 'cancelled' in err.lower():
-            self.ftp_badge.set_state('idle', 'Cancelled')
-            self.ftp_stats_label.setText('Upload cancelled.')
-            self.status_message.emit('FTP upload cancelled.')
+        if 'cancel' in err.lower():
+            self.ftp_badge.set_state('idle', 'Canceled')
+            self.ftp_stats_label.setText('Upload canceled.')
+            self.status_message.emit('FTP upload canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
         else:
             self.ftp_badge.set_state('block', 'FTP Failed', err)
             self.ftp_stats_label.setText(err if len(err) <= 95 else err[:92] + '...')
             self.error_message.emit(f'FTP upload failed: {err}')
+            self.task_state_changed.emit('failed', 'Failed')
 
     def cancel_ftp_upload(self):
         if self._ftp_worker is not None:

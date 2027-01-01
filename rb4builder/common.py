@@ -160,5 +160,6 @@ def profile():
 def environment():
     result = os.environ.copy()
     result['PYTHONUTF8'] = '1'
+    result['PYTHONIOENCODING'] = 'utf-8'
     result['RB4DX_LLVM_DIR'] = str(active_llvm_dir())
     return result

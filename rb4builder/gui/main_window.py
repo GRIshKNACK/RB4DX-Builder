@@ -61,10 +61,12 @@ def load_trimmed_banner_pixmap(path=BANNER_PATH):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, settings_path=None, app_root=None):
+    def __init__(self, settings_path=None, app_root=None, *, dotnet_detector=None, setup_runner=None):
         super().__init__()
         self._settings_path = settings_path
         self._app_root = Path(app_root) if app_root is not None else None
+        self._dotnet_detector = dotnet_detector
+        self._setup_runner = setup_runner
         self.settings = load_settings(settings_path) if settings_path else load_settings()
         if self._app_root is not None and not (settings_path and Path(settings_path).is_file()):
             self.settings['last_packager'] = str(self._app_root / 'inputs/tools/orbis-pub-cmd.exe')
@@ -103,7 +105,11 @@ class MainWindow(QMainWindow):
             banner_layout.addStretch()
             root.addWidget(self.banner_frame)
 
-        self.byo_card = ByoToolsSetupCard(root=self._app_root)
+        self.byo_card = ByoToolsSetupCard(
+            root=self._app_root,
+            dotnet_detector=self._dotnet_detector,
+            setup_runner=self._setup_runner,
+        )
         self.byo_card.refresh_visibility(configured_path=self.settings.get('last_packager'))
         root.addWidget(self.byo_card)
 
@@ -124,6 +130,10 @@ class MainWindow(QMainWindow):
         root.addWidget(self.log_drawer)
 
         self.byo_card.packager_imported.connect(self._on_byo_packager_imported)
+        self.byo_card.log_message.connect(self.log_drawer.append_log)
+        self.byo_card.status_message.connect(self.log_drawer.status_label.setText)
+        self.byo_card.error_message.connect(self.log_drawer.append_error)
+        self.byo_card.progress_changed.connect(self.log_drawer.set_progress)
         self.updater_tab.packager_edit.textChanged.connect(
             lambda txt: self.byo_card.refresh_visibility(configured_path=txt.strip())
         )

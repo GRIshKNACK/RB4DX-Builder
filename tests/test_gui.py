@@ -1162,9 +1162,10 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
         app = QApplication.instance() or QApplication([])
         settings_file = self.tmp / 'byo-settings.json'
-        win = MainWindow(settings_path=settings_file, app_root=app_root)
+        win = MainWindow(settings_path=settings_file, app_root=app_root, dotnet_detector=lambda: '8.0.404')
         try:
             self.assertFalse(win.byo_card.isHidden())
+            self.assertFalse(win.byo_card.byo_actions_widget.isHidden())
             self.assertFalse(win.windowIcon().isNull())
             self.assertIn(CYB1K_RELEASES_URL, win.byo_card.download_link.text())
             self.assertEqual(win.byo_card.open_folder_btn.text(), 'Open Tools Folder')
@@ -1184,7 +1185,10 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             self.assertTrue(is_packager_installed(root=app_root))
 
             win._on_byo_packager_imported(str(installed))
-            self.assertTrue(win.byo_card.isHidden())
+            # BYO import row hides immediately; readiness bar stays visible until toolchain cache is also ready
+            self.assertTrue(win.byo_card.byo_actions_widget.isHidden())
+            self.assertTrue(win.byo_card.readiness.packager.ready)
+            self.assertFalse(win.byo_card.isHidden())
             self.assertEqual(win.updater_tab.packager_edit.text(), str(installed))
 
             # Also test importing from a ZIP archive into a clean app root
@@ -1235,6 +1239,195 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         self.assertIn('SHA256SUMS.txt', wf_text)
         self.assertIn('python -m unittest discover -s tests -v', wf_text)
         self.assertIn('python gui.py --smoke-test', wf_text)
+
+    def test_readiness_checklist_three_items_and_background_setup_worker(self):
+        import os
+        import sys
+        import time
+        from unittest.mock import patch
+        from rb4builder.gui.byo import (
+            ByoToolsSetupCard, build_setup_cli_command, evaluate_readiness,
+        )
+        from rb4builder.setup import LLVM_REQUIRED_BINS
+
+        app_root = self.tmp / 'readiness-root'
+        app_root.mkdir()
+
+        # 1. All 3 items missing
+        def missing_dotnet():
+            raise RuntimeError('Windows .NET 8+ SDK is required.')
+
+        st0 = evaluate_readiness(root=app_root, dotnet_detector=missing_dotnet)
+        self.assertFalse(st0.packager.ready)
+        self.assertFalse(st0.dotnet.ready)
+        self.assertFalse(st0.toolchain.ready)
+        self.assertFalse(st0.all_ready)
+        self.assertTrue(st0.needs_setup)
+
+        # 2. Setup CLI command builds correctly for unfrozen & frozen modes
+        self.assertEqual(build_setup_cli_command(app_root)[-2:], [str(app_root / 'builder.py'), 'setup'])
+        with patch.object(sys, 'frozen', True, create=True):
+            self.assertEqual(build_setup_cli_command(app_root), [str(app_root / 'rb4dx-cli.exe'), 'setup'])
+
+        # 3. Widget reflects missing .NET 8 (Run Setup disabled) -> .NET ready -> Run First-Time Setup worker -> all ready hides card
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+
+        def populate_toolchain_cache(root, log_cb=None, progress_cb=None, cancel_check=None):
+            if log_cb:
+                log_cb('Publishing native Windows PkgTool.Local.exe (win-x64)...')
+            if progress_cb:
+                progress_cb(5, 5, 'Native toolchain setup complete.')
+            cache = Path(root) / '.cache'
+            (cache / 'tools/pkgtool-win-x64').mkdir(parents=True, exist_ok=True)
+            (cache / 'tools/pkgtool-win-x64/PkgTool.Local.exe').write_bytes(b'MZ')
+            llvm_bin = cache / 'tools/llvm-18.1.8/bin'
+            llvm_bin.mkdir(parents=True, exist_ok=True)
+            for name in LLVM_REQUIRED_BINS:
+                (llvm_bin / name).write_bytes(b'MZ')
+            (cache / 'oo-sdk/include').mkdir(parents=True, exist_ok=True)
+            (cache / 'oo-sdk/include/stdio.h').write_text('// ok\n', encoding='utf-8')
+            (cache / 'oo-sdk/bin/windows').mkdir(parents=True, exist_ok=True)
+            (cache / 'oo-sdk/bin/windows/create-fself.exe').write_bytes(b'MZ')
+            (cache / 'setup.json').write_text('{"mode":"native-windows"}\n', encoding='utf-8')
+            return True
+
+        card_no_dotnet = ByoToolsSetupCard(root=app_root, dotnet_detector=missing_dotnet, setup_runner=populate_toolchain_cache)
+        self.assertFalse(card_no_dotnet.isHidden())
+        self.assertFalse(card_no_dotnet.run_setup_btn.isEnabled())
+        card_no_dotnet.close()
+
+        # Now with .NET 8 SDK present: Run First-Time Setup runs in background and updates readiness
+        (app_root / 'inputs/tools').mkdir(parents=True, exist_ok=True)
+        (app_root / 'inputs/tools/orbis-pub-cmd.exe').write_bytes(b'MZ')
+        card = ByoToolsSetupCard(root=app_root, dotnet_detector=lambda: '8.0.404', setup_runner=populate_toolchain_cache)
+        try:
+            self.assertFalse(card.isHidden())
+            self.assertTrue(card.byo_actions_widget.isHidden())
+            self.assertTrue(card.run_setup_btn.isEnabled())
+            done_events = []
+            card.setup_completed.connect(lambda: done_events.append(True))
+
+            card.start_first_time_setup()
+            deadline = time.monotonic() + 5.0
+            while card._setup_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+
+            self.assertEqual(done_events, [True])
+            self.assertTrue(card.readiness.all_ready)
+            self.assertTrue(card.readiness.toolchain.ready)
+            self.assertTrue(card.run_setup_btn.isHidden())
+            self.assertTrue(card.isHidden())
+        finally:
+            card.close()
+            app.processEvents()
+
+    def test_disk_space_preflight_thresholds_and_tab_cancel_or_proceed(self):
+        import os
+        from collections import namedtuple
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from rb4builder.gui import tab_dlc as tab_dlc_mod
+        from rb4builder.gui import tab_merger as tab_merger_mod
+        from rb4builder.gui import tab_updater as tab_updater_mod
+        from rb4builder.gui.preflight import (
+            GIB, MIN_BASE_UPDATE_MERGE_BYTES, MIN_DLC_MERGE_BYTES,
+            MIN_RB4DX_REPACK_BYTES, MIN_RB4DX_STOCK_UPDATE_BYTES,
+            check_workspace_disk_space, estimate_dlc_merge_required_bytes,
+            estimate_game_merge_required_bytes, estimate_rb4dx_update_required_bytes,
+        )
+
+        DiskUsage = namedtuple('DiskUsage', ['total', 'used', 'free'])
+
+        # 1. Floor & scaling thresholds
+        small_pair = [SimpleNamespace(size=1 * GIB, path=None), SimpleNamespace(size=2 * GIB, path=None)]
+        self.assertEqual(estimate_game_merge_required_bytes(small_pair, apply_rb4dx=False), MIN_BASE_UPDATE_MERGE_BYTES)
+        large_pair = [SimpleNamespace(size=16 * GIB, path=None), SimpleNamespace(size=6 * GIB, path=None)]
+        self.assertGreater(estimate_game_merge_required_bytes(large_pair, apply_rb4dx=False), 45 * GIB)
+        self.assertGreater(
+            estimate_game_merge_required_bytes(large_pair, apply_rb4dx=True),
+            estimate_game_merge_required_bytes(large_pair, apply_rb4dx=False),
+        )
+
+        small_pkg = SimpleNamespace(size=1 * GIB, path=None)
+        self.assertEqual(estimate_rb4dx_update_required_bytes(small_pkg, asset_only_repack=False), MIN_RB4DX_STOCK_UPDATE_BYTES)
+        self.assertEqual(estimate_rb4dx_update_required_bytes(small_pkg, asset_only_repack=True), MIN_RB4DX_REPACK_BYTES)
+
+        dlc_items = [
+            SimpleNamespace(size=4 * GIB, keep=True, error=''),
+            SimpleNamespace(size=10 * GIB, keep=False, error=''),  # skipped -> excluded
+            SimpleNamespace(size=6 * GIB, keep=True, error='bad'),  # errored -> excluded
+        ]
+        self.assertEqual(estimate_dlc_merge_required_bytes([]), MIN_DLC_MERGE_BYTES)
+        self.assertEqual(estimate_dlc_merge_required_bytes(dlc_items), int(4 * GIB * 2.5) + GIB)
+
+        # 2. Low vs sufficient free space detection
+        low_res = check_workspace_disk_space(
+            35 * GIB,
+            workspace_path=self.tmp / '.work',
+            disk_usage_fn=lambda _p: DiskUsage(500 * GIB, 480 * GIB, 20 * GIB),
+        )
+        self.assertFalse(low_res.ok)
+        self.assertAlmostEqual(low_res.required_gb, 35.0, places=1)
+        self.assertAlmostEqual(low_res.available_gb, 20.0, places=1)
+        self.assertAlmostEqual(low_res.shortfall_gb, 15.0, places=1)
+        self.assertIn('35.0 GB', low_res.message)
+        self.assertIn('20.0 GB', low_res.message)
+
+        ok_res = check_workspace_disk_space(
+            35 * GIB,
+            workspace_path=self.tmp / '.work',
+            disk_usage_fn=lambda _p: DiskUsage(500 * GIB, 400 * GIB, 100 * GIB),
+        )
+        self.assertTrue(ok_res.ok)
+        self.assertEqual(ok_res.shortfall_bytes, 0)
+
+        # 3. Verify GameMergerTab, UpdaterTab, and DlcMergerTab abort when user cancels low-disk warning
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+        cid = 'UP8802-CUSA02084_00-ROCKBAND4PS40000'
+        base_info = inspect_pkg_file(_write_fake_pkg(
+            self.tmp / 'disk_base.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'},
+        ))
+        upd_info = inspect_pkg_file(_write_fake_pkg(
+            self.tmp / 'disk_upd.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+        ))
+
+        merger = tab_merger_mod.GameMergerTab({'apply_rb4dx_on_merge': False})
+        merger.base_pkg = base_info
+        merger.update_pkg = upd_info
+        with patch.object(tab_merger_mod, 'check_workspace_disk_space', return_value=low_res), \
+             patch.object(tab_merger_mod, 'confirm_disk_space_or_warn', return_value=False) as mock_warn:
+            merger._start_merge()
+            mock_warn.assert_called_once()
+            self.assertIsNone(merger._worker)
+        merger.close()
+
+        updater = tab_updater_mod.UpdaterTab({})
+        updater.pkg_info = base_info
+        updater.deluxe_path = self.tmp / 'dx.zip'
+        with patch.object(tab_updater_mod, 'check_workspace_disk_space', return_value=low_res), \
+             patch.object(tab_updater_mod, 'confirm_disk_space_or_warn', return_value=False) as mock_warn:
+            updater._start_update()
+            mock_warn.assert_called_once()
+            self.assertIsNone(updater._worker)
+        updater.close()
+
+        dlc_tab = tab_dlc_mod.DlcMergerTab({'dlc_content_id': 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'})
+        dlc_tab.items = [SimpleNamespace(size=4 * GIB, keep=True, error='', path=self.tmp / 'song.pkg')]
+        with patch.object(tab_dlc_mod, 'check_workspace_disk_space', return_value=low_res), \
+             patch.object(tab_dlc_mod, 'confirm_disk_space_or_warn', return_value=False) as mock_warn:
+            dlc_tab._start_merge()
+            mock_warn.assert_called_once()
+            self.assertIsNone(dlc_tab._build_worker)
+        dlc_tab.close()
+        app.processEvents()
 
 
 if __name__ == '__main__':

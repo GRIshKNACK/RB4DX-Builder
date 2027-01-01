@@ -32,6 +32,7 @@ hiddenimports = [
     'rb4builder.gui.dlc',
     'rb4builder.gui.inspector',
     'rb4builder.gui.main_window',
+    'rb4builder.gui.preflight',
     'rb4builder.gui.settings',
     'rb4builder.gui.tab_dlc',
     'rb4builder.gui.tab_merger',

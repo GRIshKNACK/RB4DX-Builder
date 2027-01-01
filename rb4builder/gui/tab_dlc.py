@@ -12,6 +12,9 @@ from .dlc import (
     build_dlc_merged_pkgs, inspect_dlc_pkg, is_rivals_expansion_cid,
     plan_dlc_batches, resolve_dlc_duplicates,
 )
+from .preflight import (
+    check_workspace_disk_space, confirm_disk_space_or_warn, estimate_dlc_merge_required_bytes,
+)
 from .widgets import DropZoneFrame, WorkerThread
 
 
@@ -277,6 +280,19 @@ class DlcMergerTab(QWidget):
         if len(cid) != 36:
             QMessageBox.warning(self, 'Invalid Content ID', 'PS4 Content ID must be 36 characters (e.g. UP8802-CUSA02084_00-RB4DXDLCMEGA0001).')
             return
+        required_bytes = estimate_dlc_merge_required_bytes(self.items)
+        disk_check = check_workspace_disk_space(required_bytes)
+        if not disk_check.ok:
+            if not confirm_disk_space_or_warn(self, disk_check, 'DLC Merger'):
+                self.log_message.emit(
+                    f'DLC merge cancelled due to low disk space on {disk_check.drive_label} '
+                    f'({disk_check.available_gb:.1f} GB free; {disk_check.required_gb:.1f} GB estimated).'
+                )
+                return
+            self.log_message.emit(
+                f'WARNING: Proceeding with low disk space on {disk_check.drive_label} '
+                f'({disk_check.available_gb:.1f} GB free; {disk_check.required_gb:.1f} GB estimated).'
+            )
         self.last_output_dir = None
         self.open_out_btn.setEnabled(False)
         self.build_btn.setEnabled(False)

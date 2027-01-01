@@ -1,18 +1,50 @@
-"""First-run Bring-Your-Own (BYO) Fake PKG Tools 3.87 setup card and safe local importer.
+"""First-run 3-item readiness checklist & Bring-Your-Own (BYO) Fake PKG Tools 3.87 setup card.
 
-Never bundles or auto-downloads orbis-pub-cmd.exe or CyB1K PS4-Fake-PKG-Tools-3.87.
+Checks live readiness for:
+  1. orbis-pub-cmd.exe (strictly BYO — never bundled or auto-downloaded)
+  2. Windows .NET 8+ SDK
+  3. Native Toolchain Cache (PkgTool.Local.exe, portable LLVM 18.1.8, OpenOrbis SDK)
 """
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import os
 import shutil
+import sys
 import zipfile
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout,
+    QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
-from ..common import LOCK, ROOT, read_json, sha256
+from ..common import LOCK, ROOT, environment, read_json, sha256
+from ..setup import LLVM_REQUIRED_BINS, detect_windows_dotnet_sdk
+from .universal import _stream_subprocess
+from .widgets import CompatibilityBadge, WorkerThread
 
 CYB1K_RELEASES_URL = 'https://github.com/CyB1K/PS4-Fake-PKG-Tools-3.87/releases'
+
+
+@dataclass
+class ReadinessItem:
+    key: str
+    label: str
+    ready: bool
+    badge_text: str
+    detail: str
+
+
+@dataclass
+class ReadinessStatus:
+    packager: ReadinessItem
+    dotnet: ReadinessItem
+    toolchain: ReadinessItem
+
+    @property
+    def all_ready(self) -> bool:
+        return self.packager.ready and self.dotnet.ready and self.toolchain.ready
+
+    @property
+    def needs_setup(self) -> bool:
+        return not self.toolchain.ready
 
 
 def byo_tools_dir(root=None):
@@ -31,6 +63,132 @@ def is_packager_installed(root=None, configured_path=None):
         if candidate.is_file() and candidate.name.lower() == 'orbis-pub-cmd.exe':
             return True
     return False
+
+
+def check_packager_readiness(root=None, configured_path=None) -> ReadinessItem:
+    """Check whether user-supplied orbis-pub-cmd.exe is installed locally (strictly BYO)."""
+    installed = is_packager_installed(root=root, configured_path=configured_path)
+    if installed:
+        return ReadinessItem(
+            key='packager',
+            label='orbis-pub-cmd.exe',
+            ready=True,
+            badge_text='orbis-pub-cmd.exe · Ready',
+            detail='User-supplied Fake PKG Tools packager detected.',
+        )
+    return ReadinessItem(
+        key='packager',
+        label='orbis-pub-cmd.exe',
+        ready=False,
+        badge_text='orbis-pub-cmd.exe · Missing (BYO)',
+        detail='Bring-Your-Own packager required. Never bundled or auto-downloaded.',
+    )
+
+
+def check_dotnet_readiness(detector=None) -> ReadinessItem:
+    """Check whether Windows .NET 8+ SDK is available on the host."""
+    detect_fn = detector or detect_windows_dotnet_sdk
+    try:
+        version = str(detect_fn() or '').strip()
+    except Exception as exc:
+        return ReadinessItem(
+            key='dotnet',
+            label='.NET 8 SDK',
+            ready=False,
+            badge_text='.NET 8 SDK · Missing',
+            detail=str(exc) or 'Install .NET 8 SDK: winget install Microsoft.DotNet.SDK.8',
+        )
+    return ReadinessItem(
+        key='dotnet',
+        label='.NET 8 SDK',
+        ready=True,
+        badge_text=f'.NET SDK · {version or "Ready"}',
+        detail=f'Windows .NET SDK {version} detected.',
+    )
+
+
+def check_toolchain_cache_readiness(root=None) -> ReadinessItem:
+    """Check whether the native Windows toolchain cache (PkgTool, LLVM 18, OpenOrbis) is ready."""
+    base = Path(root) if root is not None else ROOT
+    cache = base / '.cache'
+    missing = []
+    if not (cache / 'tools/pkgtool-win-x64/PkgTool.Local.exe').is_file():
+        missing.append('PkgTool.Local.exe')
+    llvm_bin = cache / 'tools/llvm-18.1.8/bin'
+    if not all((llvm_bin / name).is_file() for name in LLVM_REQUIRED_BINS):
+        missing.append('LLVM 18.1.8')
+    if not ((cache / 'oo-sdk/include/stdio.h').is_file()
+            and (cache / 'oo-sdk/bin/windows/create-fself.exe').is_file()):
+        missing.append('OpenOrbis SDK')
+    if not (cache / 'setup.json').is_file():
+        missing.append('setup.json')
+    if not missing:
+        return ReadinessItem(
+            key='toolchain',
+            label='Native Toolchain Cache',
+            ready=True,
+            badge_text='Native Toolchain · Ready',
+            detail='PkgTool.Local.exe, LLVM 18.1.8, and OpenOrbis SDK are cached natively.',
+        )
+    return ReadinessItem(
+        key='toolchain',
+        label='Native Toolchain Cache',
+        ready=False,
+        badge_text='Native Toolchain · Not Set Up',
+        detail='Missing cached components: ' + ', '.join(missing) + '. Click Run First-Time Setup.',
+    )
+
+
+def evaluate_readiness(root=None, configured_path=None, dotnet_detector=None) -> ReadinessStatus:
+    """Evaluate all 3 first-run readiness prerequisites."""
+    return ReadinessStatus(
+        packager=check_packager_readiness(root=root, configured_path=configured_path),
+        dotnet=check_dotnet_readiness(detector=dotnet_detector),
+        toolchain=check_toolchain_cache_readiness(root=root),
+    )
+
+
+def build_setup_cli_command(root=None):
+    """Construct the native setup command for unfrozen Python or frozen PyInstaller builds."""
+    base = Path(root) if root is not None else ROOT
+    if getattr(sys, 'frozen', False):
+        return [str(base / 'rb4dx-cli.exe'), 'setup']
+    return [sys.executable, str(base / 'builder.py'), 'setup']
+
+
+def run_native_first_time_setup(*, root=None, log_cb=None, progress_cb=None, cancel_check=None):
+    """Run native Windows toolchain setup (PkgTool + LLVM 18.1.8 + OpenOrbis SDK) with live logs."""
+    base = Path(root) if root is not None else ROOT
+    cmd = build_setup_cli_command(base)
+    milestones = [
+        ('Using Windows .NET SDK', (1, 5, 'Checking Windows .NET SDK...')),
+        ('Preparing ', (2, 5, 'Preparing pinned dependency checkouts...')),
+        ('OpenOrbis', (3, 5, 'Preparing OpenOrbis SDK headers & tools...')),
+        ('LLVM 18.1.8', (4, 5, 'Preparing portable Windows LLVM 18.1.8...')),
+        ('PkgTool.Local.exe', (5, 5, 'Building native Windows PkgTool.Local.exe...')),
+    ]
+
+    def _on_line(line):
+        if log_cb:
+            log_cb(line)
+        if progress_cb:
+            for needle, (cur, tot, msg) in milestones:
+                if needle in line:
+                    progress_cb(cur, tot, msg)
+                    break
+
+    if progress_cb:
+        progress_cb(0, 5, 'Starting native first-time setup...')
+    _stream_subprocess(
+        cmd,
+        cwd=base,
+        env=environment(),
+        log_cb=_on_line,
+        cancel_check=cancel_check,
+    )
+    if progress_cb:
+        progress_cb(5, 5, 'Native toolchain setup complete.')
+    return True
 
 
 def _copy_directory_contents(src_dir, dst_dir):
@@ -111,42 +269,78 @@ def import_packager_into_tools(source, *, root=None):
 
 
 class ByoToolsSetupCard(QFrame):
-    """First-run card shown when inputs/tools/orbis-pub-cmd.exe is missing."""
+    """Compact 3-item first-run readiness checklist card (BYO packager, .NET 8 SDK, Native Toolchain)."""
     packager_imported = Signal(str)
+    setup_completed = Signal()
+    log_message = Signal(str)
+    status_message = Signal(str)
+    error_message = Signal(str)
+    progress_changed = Signal(int, int, str)
 
-    def __init__(self, root=None, parent=None):
+    def __init__(self, root=None, *, dotnet_detector=None, setup_runner=None, parent=None):
         super().__init__(parent)
         self._root = Path(root) if root is not None else ROOT
+        self._dotnet_detector = dotnet_detector
+        self._setup_runner = setup_runner
+        self._configured_path = None
+        self._setup_worker = None
+        self.readiness = None
+
         self.setObjectName('Card')
         self.setStyleSheet(
-            'QFrame#Card { background-color: #1e293b; border: 1px solid #f59e0b; border-radius: 8px; }'
+            'QFrame#Card { background-color: #161f2b; border: 1px solid #f59e0b; border-radius: 8px; }'
         )
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setContentsMargins(12, 8, 12, 8)
         layout.setSpacing(6)
 
-        title = QLabel('First-Run Setup · Bring Your Own Packager (orbis-pub-cmd.exe)')
-        title.setStyleSheet('font-weight: 700; color: #fcd34d; font-size: 13px; border: none;')
-        layout.addWidget(title)
+        # Row 1: Compact 3-item readiness status pills + Run First-Time Setup / Refresh
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        title = QLabel('First-Run Readiness')
+        title.setStyleSheet('font-weight: 700; color: #fcd34d; font-size: 12px; border: none;')
+        top_row.addWidget(title)
+
+        self.packager_badge = CompatibilityBadge('orbis-pub-cmd.exe')
+        self.dotnet_badge = CompatibilityBadge('.NET 8 SDK')
+        self.toolchain_badge = CompatibilityBadge('Native Toolchain')
+        top_row.addWidget(self.packager_badge)
+        top_row.addWidget(self.dotnet_badge)
+        top_row.addWidget(self.toolchain_badge)
+        top_row.addStretch()
+
+        self.run_setup_btn = QPushButton('Run First-Time Setup')
+        self.run_setup_btn.setObjectName('PrimaryButton')
+        self.run_setup_btn.clicked.connect(self.start_first_time_setup)
+        self.refresh_btn = QPushButton('Refresh')
+        self.refresh_btn.clicked.connect(lambda: self.refresh_visibility(self._configured_path))
+        top_row.addWidget(self.run_setup_btn)
+        top_row.addWidget(self.refresh_btn)
+        layout.addLayout(top_row)
+
+        # Row 2: BYO packager guidance & local import controls (hidden once orbis-pub-cmd.exe is installed)
+        self.byo_actions_widget = QWidget()
+        self.byo_actions_widget.setStyleSheet('background: transparent; border: none;')
+        byo_outer = QVBoxLayout(self.byo_actions_widget)
+        byo_outer.setContentsMargins(0, 2, 0, 0)
+        byo_outer.setSpacing(5)
 
         desc = QLabel(
-            'RB4DX PKGDX does not bundle or auto-download Fake PKG Tools. '
-            'Download CyB1K PS4-Fake-PKG-Tools-3.87, then import the ZIP or orbis-pub-cmd.exe '
+            'RB4DX PKGDX never bundles or auto-downloads Fake PKG Tools. '
+            'Download CyB1K PS4-Fake-PKG-Tools-3.87 and import the ZIP or orbis-pub-cmd.exe '
             '(with its DLLs and ext/ folder) into inputs\\tools\\.'
         )
         desc.setWordWrap(True)
-        desc.setStyleSheet('color: #e2e8f0; font-size: 12px; border: none;')
-        layout.addWidget(desc)
+        desc.setStyleSheet('color: #cbd5e1; font-size: 11px; border: none;')
+        byo_outer.addWidget(desc)
 
         btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 0, 0, 0)
         btn_row.setSpacing(8)
         self.import_btn = QPushButton('Browse / Import into inputs/tools/')
-        self.import_btn.setObjectName('PrimaryButton')
         self.import_btn.clicked.connect(self._browse_and_import)
         self.open_folder_btn = QPushButton('Open Tools Folder')
         self.open_folder_btn.clicked.connect(self._open_tools_folder)
-        self.refresh_btn = QPushButton('Refresh')
-        self.refresh_btn.clicked.connect(self.refresh_visibility)
 
         self.download_link = QLabel(
             f'<a href="{CYB1K_RELEASES_URL}" style="color: #7dd3fc;">'
@@ -158,18 +352,94 @@ class ByoToolsSetupCard(QFrame):
 
         btn_row.addWidget(self.import_btn)
         btn_row.addWidget(self.open_folder_btn)
-        btn_row.addWidget(self.refresh_btn)
         btn_row.addSpacing(8)
         btn_row.addWidget(self.download_link)
         btn_row.addStretch()
-        layout.addLayout(btn_row)
+        byo_outer.addLayout(btn_row)
+        layout.addWidget(self.byo_actions_widget)
 
         self.refresh_visibility()
 
     def refresh_visibility(self, configured_path=None):
-        installed = is_packager_installed(root=self._root, configured_path=configured_path)
-        self.setVisible(not installed)
-        return not installed
+        if configured_path is not None:
+            self._configured_path = configured_path
+        status = evaluate_readiness(
+            root=self._root,
+            configured_path=self._configured_path,
+            dotnet_detector=self._dotnet_detector,
+        )
+        self.readiness = status
+
+        self.packager_badge.set_state(
+            'ok' if status.packager.ready else 'warn',
+            status.packager.badge_text,
+            status.packager.detail,
+        )
+        self.dotnet_badge.set_state(
+            'ok' if status.dotnet.ready else 'block',
+            status.dotnet.badge_text,
+            status.dotnet.detail,
+        )
+        self.toolchain_badge.set_state(
+            'ok' if status.toolchain.ready else 'warn',
+            status.toolchain.badge_text,
+            status.toolchain.detail,
+        )
+
+        self.byo_actions_widget.setVisible(not status.packager.ready)
+        busy = self._setup_worker is not None
+        self.run_setup_btn.setVisible(status.needs_setup)
+        self.run_setup_btn.setEnabled(not busy and status.dotnet.ready)
+        if not status.dotnet.ready:
+            self.run_setup_btn.setToolTip(status.dotnet.detail)
+        else:
+            self.run_setup_btn.setToolTip('Download & build native PkgTool.Local.exe, LLVM 18.1.8, and OpenOrbis SDK.')
+
+        visible = not status.all_ready
+        self.setVisible(visible)
+        return visible
+
+    def start_first_time_setup(self):
+        if self._setup_worker is not None:
+            return
+        self.run_setup_btn.setEnabled(False)
+        self.run_setup_btn.setText('Setting Up...')
+        self.refresh_btn.setEnabled(False)
+        self.status_message.emit('Running native first-time setup...')
+        self.log_message.emit('Starting native Windows toolchain setup (PkgTool + LLVM 18.1.8 + OpenOrbis SDK)...')
+
+        runner = self._setup_runner
+        root = self._root
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            if runner is not None:
+                return runner(root=root, log_cb=log_cb, progress_cb=progress_cb, cancel_check=cancel_check)
+            return run_native_first_time_setup(
+                root=root, log_cb=log_cb, progress_cb=progress_cb, cancel_check=cancel_check,
+            )
+
+        self._setup_worker = WorkerThread(_task)
+        self._setup_worker.log_line.connect(self.log_message.emit)
+        self._setup_worker.progress.connect(self.progress_changed.emit)
+        self._setup_worker.succeeded.connect(self._on_setup_succeeded)
+        self._setup_worker.failed.connect(self._on_setup_failed)
+        self._setup_worker.finished.connect(self._on_setup_finished)
+        self._setup_worker.start()
+
+    def _on_setup_succeeded(self, _res):
+        self.log_message.emit('Native first-time setup completed successfully.')
+        self.status_message.emit('Native toolchain cache ready.')
+        self.setup_completed.emit()
+
+    def _on_setup_failed(self, err):
+        self.error_message.emit(f'First-time setup failed: {err}')
+        QMessageBox.critical(self, 'First-Time Setup Failed', str(err))
+
+    def _on_setup_finished(self):
+        self._setup_worker = None
+        self.run_setup_btn.setText('Run First-Time Setup')
+        self.refresh_btn.setEnabled(True)
+        self.refresh_visibility(self._configured_path)
 
     def _open_tools_folder(self):
         folder = byo_tools_dir(self._root)
@@ -198,5 +468,5 @@ class ByoToolsSetupCard(QFrame):
                 f'Imported {installed}, but its SHA-256 does not match the validated Fake PKG Tools 3.87 build.\n'
                 'Make sure you selected Fake PKG Tools 3.87.',
             )
-        self.refresh_visibility()
+        self.refresh_visibility(str(installed))
         self.packager_imported.emit(str(installed))

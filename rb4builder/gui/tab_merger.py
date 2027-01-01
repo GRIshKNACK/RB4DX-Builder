@@ -11,6 +11,9 @@ from .inspector import (
     evaluate_compatibility, format_pkg_summary, inspect_pkg_file,
     resolve_profile_for_pkgs, route_dropped_game_pkgs,
 )
+from .preflight import (
+    check_workspace_disk_space, confirm_disk_space_or_warn, estimate_game_merge_required_bytes,
+)
 from .universal import run_builder_task
 from .widgets import CompatibilityBadge, DropZoneFrame, WorkerThread
 
@@ -296,6 +299,24 @@ class GameMergerTab(QWidget):
         if self._worker is not None:
             return
         apply_dx = self.apply_rb4dx_cb.isChecked()
+        active_pkgs = self._active_pkgs()
+        required_bytes = estimate_game_merge_required_bytes(
+            active_pkgs,
+            apply_rb4dx=apply_dx,
+            deluxe_path=self.deluxe_path if apply_dx else None,
+        )
+        disk_check = check_workspace_disk_space(required_bytes)
+        if not disk_check.ok:
+            if not confirm_disk_space_or_warn(self, disk_check, 'Game Merger'):
+                self.log_message.emit(
+                    f'Merge cancelled due to low disk space on {disk_check.drive_label} '
+                    f'({disk_check.available_gb:.1f} GB free; {disk_check.required_gb:.1f} GB estimated).'
+                )
+                return
+            self.warning_message.emit(
+                f'WARNING: Proceeding with low disk space on {disk_check.drive_label} '
+                f'({disk_check.available_gb:.1f} GB free; {disk_check.required_gb:.1f} GB estimated).'
+            )
         if apply_dx:
             mode = 'rb4dx_standalone' if self.standalone_app_cb.isChecked() else 'rb4dx_patch'
         else:

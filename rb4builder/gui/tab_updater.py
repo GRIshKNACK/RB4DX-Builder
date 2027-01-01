@@ -12,6 +12,9 @@ from .inspector import (
     format_pkg_summary, inspect_pkg_file, pinned_plugin_commit,
     resolve_profile_for_pkgs,
 )
+from .preflight import (
+    check_workspace_disk_space, confirm_disk_space_or_warn, estimate_rb4dx_update_required_bytes,
+)
 from .universal import get_compiled_eboot_cache, run_rb4dx_updater_task
 from .updater import (
     check_github_updates, download_nightly_asset, load_nightly_cache_meta,
@@ -521,6 +524,24 @@ class UpdaterTab(QWidget):
     def _start_update(self):
         if self._worker is not None:
             return
+        is_repack = bool(self.pkg_info and self.pkg_info.rb4dx_kind == 'rb4dx_patched')
+        required_bytes = estimate_rb4dx_update_required_bytes(
+            self.pkg_info,
+            deluxe_path=self.deluxe_path,
+            asset_only_repack=is_repack,
+        )
+        disk_check = check_workspace_disk_space(required_bytes)
+        if not disk_check.ok:
+            if not confirm_disk_space_or_warn(self, disk_check, 'RB4DX Updater'):
+                self.log_message.emit(
+                    f'Update cancelled due to low disk space on {disk_check.drive_label} '
+                    f'({disk_check.available_gb:.1f} GB free; {disk_check.required_gb:.1f} GB estimated).'
+                )
+                return
+            self.warning_message.emit(
+                f'WARNING: Proceeding with low disk space on {disk_check.drive_label} '
+                f'({disk_check.available_gb:.1f} GB free; {disk_check.required_gb:.1f} GB estimated).'
+            )
         replace = self.replace_cb.isEnabled() and self.replace_cb.isChecked()
         self.last_output_dir = None
         self._build_warnings = []

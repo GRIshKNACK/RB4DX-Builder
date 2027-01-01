@@ -2,7 +2,7 @@
 from pathlib import Path
 import base64
 from PySide6.QtCore import QByteArray, QRect, Qt
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QMainWindow, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -18,6 +18,18 @@ from .theme import DARK_STYLESHEET
 from .widgets import CollapsibleLogDrawer
 
 BANNER_PATH = BUNDLE_ROOT / 'docs/images/banner.png'
+APP_ICON_ICO = BUNDLE_ROOT / 'docs/images/app-icon.ico'
+APP_ICON_PNG = BUNDLE_ROOT / 'docs/images/app-icon.png'
+
+
+def load_app_icon():
+    """Load the banner-styled application QIcon from bundled docs/images/."""
+    for candidate in (APP_ICON_ICO, APP_ICON_PNG):
+        if candidate.is_file():
+            icon = QIcon(str(candidate))
+            if not icon.isNull():
+                return icon
+    return QIcon()
 
 
 def load_trimmed_banner_pixmap(path=BANNER_PATH):
@@ -57,6 +69,9 @@ class MainWindow(QMainWindow):
         if self._app_root is not None and not (settings_path and Path(settings_path).is_file()):
             self.settings['last_packager'] = str(self._app_root / 'inputs/tools/orbis-pub-cmd.exe')
         self.setWindowTitle(f'RB4DX PKGDX  v{GUI_VERSION}')
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
         self.setMinimumSize(940, 680)
         self.setStyleSheet(DARK_STYLESHEET)
 

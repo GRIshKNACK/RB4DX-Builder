@@ -1165,6 +1165,7 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         win = MainWindow(settings_path=settings_file, app_root=app_root)
         try:
             self.assertFalse(win.byo_card.isHidden())
+            self.assertFalse(win.windowIcon().isNull())
             self.assertIn(CYB1K_RELEASES_URL, win.byo_card.download_link.text())
             self.assertEqual(win.byo_card.open_folder_btn.text(), 'Open Tools Folder')
             self.assertIn('inputs/tools/', win.byo_card.import_btn.text())
@@ -1202,14 +1203,24 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             win.close()
             app.processEvents()
 
-        # 3. Verify packaging spec, Inno Setup script, and GitHub Actions workflow invariants
+        # 3. Verify banner-styled icon assets, packaging spec, Inno Setup script, and GitHub Actions workflow invariants
+        ico_path = repo_root / 'docs/images/app-icon.ico'
+        png_path = repo_root / 'docs/images/app-icon.png'
+        self.assertTrue(ico_path.is_file())
+        self.assertTrue(png_path.is_file())
+        ico_hdr = ico_path.read_bytes()[:6]
+        reserved, img_type, img_count = struct.unpack('<HHH', ico_hdr)
+        self.assertEqual((reserved, img_type), (0, 1))
+        self.assertGreaterEqual(img_count, 5)
+
         spec_text = (repo_root / 'packaging/rb4dx-pkgdx.spec').read_text(encoding='utf-8')
-        for expected in ('RB4DX-PKGDX', 'rb4dx-cli', 'core', 'patches', 'dependencies.lock.json'):
+        for expected in ('RB4DX-PKGDX', 'rb4dx-cli', 'app-icon.ico', 'core', 'patches', 'dependencies.lock.json'):
             self.assertIn(expected, spec_text)
         self.assertNotIn('orbis-pub-cmd.exe', spec_text)
 
         iss_text = (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8')
         self.assertIn('PrivilegesRequired=lowest', iss_text)
+        self.assertIn(r'SetupIconFile=..\docs\images\app-icon.ico', iss_text)
         self.assertIn(r'{localappdata}\Programs\RB4DX-PKGDX', iss_text)
         self.assertIn('{autodesktop}', iss_text)
         self.assertIn('{autoprograms}', iss_text)

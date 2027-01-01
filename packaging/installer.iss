@@ -34,6 +34,7 @@ OutputBaseFilename=RB4DX-PKGDX-{#ReleaseVersion}-Setup
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\docs\images\app-icon.ico
 UninstallDisplayIcon={app}\RB4DX-PKGDX.exe
 LicenseFile=..\LICENSE
 

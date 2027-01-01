@@ -4,6 +4,7 @@ from pathlib import Path
 
 SPEC_DIR = Path(SPECPATH).resolve()
 REPO_ROOT = SPEC_DIR.parent
+APP_ICON = str(REPO_ROOT / 'docs/images/app-icon.ico')
 
 datas = [
     (str(REPO_ROOT / 'core'), 'core'),
@@ -66,6 +67,7 @@ gui_exe = EXE(
     strip=False,
     upx=False,
     console=False,
+    icon=APP_ICON,
 )
 
 cli_a = Analysis(
@@ -92,6 +94,7 @@ cli_exe = EXE(
     strip=False,
     upx=False,
     console=True,
+    icon=APP_ICON,
 )
 
 coll = COLLECT(

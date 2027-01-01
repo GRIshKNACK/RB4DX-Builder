@@ -61,6 +61,14 @@ def load_trimmed_banner_pixmap(path=BANNER_PATH):
     return QPixmap.fromImage(img)
 
 
+MAJOR_COMPLETION_LABELS = frozenset({
+    'Build Complete',
+    'Transfer Complete',
+    'Verified',
+    'Complete',
+})
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings_path=None, app_root=None, *, dotnet_detector=None, setup_runner=None):
         super().__init__()
@@ -72,6 +80,7 @@ class MainWindow(QMainWindow):
         self._dotnet_detector = dotnet_detector
         self._setup_runner = setup_runner
         self._active_workers = 0
+        self._sticky_completion_badge = None
         self.settings = load_settings(self._settings_path) if self._settings_path else load_settings()
         if self._app_root is not None and not (self._settings_path and Path(self._settings_path).is_file()):
             self.settings['last_packager'] = str(self._app_root / 'inputs/tools/orbis-pub-cmd.exe')
@@ -119,9 +128,10 @@ class MainWindow(QMainWindow):
         root.addWidget(self.byo_card)
 
         self.tabs = QTabWidget()
-        self.updater_tab = UpdaterTab(self.settings, app_root=self._app_root)
-        self.merger_tab = GameMergerTab(self.settings, app_root=self._app_root)
-        self.dlc_tab = DlcMergerTab(self.settings)
+        readiness_fn = lambda: self.byo_card.readiness
+        self.updater_tab = UpdaterTab(self.settings, app_root=self._app_root, readiness_provider=readiness_fn)
+        self.merger_tab = GameMergerTab(self.settings, app_root=self._app_root, readiness_provider=readiness_fn)
+        self.dlc_tab = DlcMergerTab(self.settings, app_root=self._app_root, readiness_provider=readiness_fn)
         self.lan_tab = LanSenderTab(self.settings, app_root=self._app_root)
         self.utilities_tab = UtilitiesTab(self.settings, app_root=self._app_root)
         self.tabs.addTab(self.updater_tab, 'RB4DX Updater')
@@ -138,10 +148,12 @@ class MainWindow(QMainWindow):
             app_root=self._app_root,
             app_version=GUI_VERSION,
         )
+        self.log_drawer.cleared.connect(self._on_log_cleared)
         root.addWidget(self.log_drawer)
 
         self.byo_card.packager_imported.connect(self._on_byo_packager_imported)
         self.byo_card.setup_completed.connect(self._on_first_time_setup_completed)
+        self.byo_card.readiness_changed.connect(self._on_byo_readiness_changed)
         self.byo_card.log_message.connect(self.log_drawer.append_log)
         self.byo_card.status_message.connect(self.log_drawer.set_status)
         self.byo_card.error_message.connect(self.log_drawer.append_error)
@@ -160,6 +172,7 @@ class MainWindow(QMainWindow):
             tab.error_message.connect(self.log_drawer.append_error)
             tab.progress_changed.connect(self.log_drawer.set_progress)
             tab.task_state_changed.connect(self._on_task_state_changed)
+            tab.readiness_changed.connect(lambda t=tab: self._on_tab_readiness_changed(t))
             tab.busy_changed.connect(self._on_worker_busy_changed)
             tab.build_pkg_created.connect(self.lan_tab.maybe_auto_load_built_pkg)
             tab.send_to_lan_requested.connect(self._on_send_to_lan_requested)
@@ -169,6 +182,7 @@ class MainWindow(QMainWindow):
         self.dlc_tab.error_message.connect(self.log_drawer.append_error)
         self.dlc_tab.progress_changed.connect(self.log_drawer.set_progress)
         self.dlc_tab.task_state_changed.connect(self._on_task_state_changed)
+        self.dlc_tab.readiness_changed.connect(lambda: self._on_tab_readiness_changed(self.dlc_tab))
         self.dlc_tab.busy_changed.connect(self._on_worker_busy_changed)
         self.dlc_tab.settings_changed.connect(self.persist_settings)
         self.dlc_tab.build_pkg_created.connect(self.lan_tab.maybe_auto_load_built_pkg)
@@ -179,6 +193,7 @@ class MainWindow(QMainWindow):
         self.lan_tab.error_message.connect(self.log_drawer.append_error)
         self.lan_tab.progress_changed.connect(self.log_drawer.set_progress)
         self.lan_tab.task_state_changed.connect(self._on_task_state_changed)
+        self.lan_tab.readiness_changed.connect(lambda: self._on_tab_readiness_changed(self.lan_tab))
         self.lan_tab.busy_changed.connect(self._on_worker_busy_changed)
         self.lan_tab.settings_changed.connect(self.persist_settings)
 
@@ -187,9 +202,11 @@ class MainWindow(QMainWindow):
         self.utilities_tab.error_message.connect(self.log_drawer.append_error)
         self.utilities_tab.progress_changed.connect(self.log_drawer.set_progress)
         self.utilities_tab.task_state_changed.connect(self._on_task_state_changed)
+        self.utilities_tab.readiness_changed.connect(lambda: self._on_tab_readiness_changed(self.utilities_tab))
         self.utilities_tab.busy_changed.connect(self._on_worker_busy_changed)
 
         self._restore_geometry()
+        self._sync_footer_readiness(force=True)
 
     def _update_banner_pixmap(self):
         if self._banner_pixmap.isNull():
@@ -205,18 +222,58 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._update_banner_pixmap()
 
+    def _sync_footer_readiness(self, *, force: bool = False):
+        """Update the footer progress bar to reflect the active tab's idle readiness prompt."""
+        if self._active_workers > 0:
+            return
+        if not force and self._sticky_completion_badge:
+            return
+        if force:
+            self._sticky_completion_badge = None
+        current = self.tabs.currentWidget()
+        if current is not None and hasattr(current, 'get_readiness_prompt'):
+            label, ready = current.get_readiness_prompt()
+            self.log_drawer.set_readiness_state(label, ready)
+
+    def _on_tab_readiness_changed(self, tab):
+        if self._active_workers > 0:
+            return
+        if tab is self.tabs.currentWidget():
+            self._sync_footer_readiness(force=True)
+
+    def _on_byo_readiness_changed(self):
+        if self._active_workers == 0:
+            self._sync_footer_readiness(force=True)
+
+    def _on_log_cleared(self):
+        self._sticky_completion_badge = None
+        if self._active_workers == 0:
+            self._sync_footer_readiness(force=True)
+
     def _on_task_state_changed(self, kind, label):
         if kind == 'completed':
-            self.log_drawer.set_completed_state(label)
+            if label in MAJOR_COMPLETION_LABELS:
+                self._sticky_completion_badge = label
+                self.log_drawer.set_completed_state(label)
+            else:
+                # Helper tasks (Toolkit Ready, Nightly Ready, Connected, HTTP Ready, LAN Scan)
+                # transition cleanly to the active tab's readiness state while keeping left status text intact.
+                self._sticky_completion_badge = None
+                if self._active_workers == 0:
+                    self._sync_footer_readiness(force=True)
         elif kind == 'failed':
+            self._sticky_completion_badge = label
             self.log_drawer.set_failed_state(label)
         elif kind == 'canceled':
+            self._sticky_completion_badge = label
             self.log_drawer.set_canceled_state(label)
         else:
-            self.log_drawer.set_idle_state(label)
+            self._sticky_completion_badge = None
+            self._sync_footer_readiness(force=True)
 
     def _on_worker_busy_changed(self, busy):
         if busy:
+            self._sticky_completion_badge = None
             self._active_workers += 1
             if self._active_workers == 1:
                 work_root = (self._app_root or ROOT) / '.work'
@@ -226,6 +283,8 @@ class MainWindow(QMainWindow):
                 self._active_workers -= 1
             if self._active_workers == 0:
                 self.log_drawer.stop_activity()
+                if self._sticky_completion_badge is None:
+                    self._sync_footer_readiness(force=True)
                 self.notify_build_completed()
 
     def notify_build_completed(self):
@@ -237,7 +296,8 @@ class MainWindow(QMainWindow):
         """Refresh readiness & action buttons across all tabs without requiring an app restart."""
         if (self.updater_tab._worker is None and self.updater_tab._download_worker is None
                 and self.merger_tab._worker is None and self.merger_tab._nightly_worker is None
-                and self.dlc_tab._build_worker is None and self.lan_tab._ftp_worker is None):
+                and self.dlc_tab._build_worker is None and self.lan_tab._ftp_worker is None
+                and self.lan_tab._scan_worker is None):
             self._active_workers = 0
             self.log_drawer.stop_activity()
         self.updater_tab.refresh_readiness()
@@ -245,6 +305,7 @@ class MainWindow(QMainWindow):
         self.dlc_tab.refresh_readiness()
         self.lan_tab.refresh_readiness()
         self.utilities_tab.refresh_packager_availability()
+        self._sync_footer_readiness(force=True)
 
     def _on_first_time_setup_completed(self):
         self.byo_card.refresh_visibility(configured_path=self.settings.get('last_packager'))
@@ -278,7 +339,8 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index):
         if index == self.tabs.indexOf(self.utilities_tab):
             self.utilities_tab.refresh_workspace()
-            self.utilities_tab.refresh_packager_availability()
+            self.utilities_tab.refresh_packager_availability(emit_readiness=False)
+        self._sync_footer_readiness(force=True)
 
     def _restore_geometry(self):
         encoded = self.settings.get('window_geometry') or ''

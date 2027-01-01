@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 from ..common import ROOT
+from .byo import check_toolchain_cache_readiness, is_packager_installed
 from .inspector import (
     PROFILES, can_safely_replace_in_place, evaluate_compatibility,
     format_pkg_summary, inspect_pkg_file, pinned_plugin_commit,
@@ -33,16 +34,18 @@ class UpdaterTab(QWidget):
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
     task_state_changed = Signal(str, str)
+    readiness_changed = Signal()
     busy_changed = Signal(bool)
     deluxe_source_changed = Signal(str, str)  # (path, nightly_badge_text)
     build_pkg_created = Signal(str)
     send_to_lan_requested = Signal(str)
 
-    def __init__(self, settings, *, app_root=None, nightly_downloader=None, parent=None):
+    def __init__(self, settings, *, app_root=None, nightly_downloader=None, readiness_provider=None, parent=None):
         super().__init__(parent)
         self.settings = settings
         self._app_root = Path(app_root) if app_root is not None else None
         self._nightly_downloader = nightly_downloader
+        self._readiness_provider = readiness_provider
         self.pkg_info = None
         self.deluxe_path = None
         self.latest_ps4_asset = None
@@ -280,6 +283,32 @@ class UpdaterTab(QWidget):
         self._refresh_eboot_cache_label()
         self._refresh_state()
 
+    def _is_setup_ready(self) -> bool:
+        if self._readiness_provider is not None:
+            status = self._readiness_provider()
+            if status is not None:
+                return bool(status.packager.ready and status.toolchain.ready)
+        root = self._effective_root()
+        packager = self.packager_edit.text().strip() if hasattr(self, 'packager_edit') else self.settings.get('last_packager')
+        return bool(
+            is_packager_installed(root=root, configured_path=packager)
+            and check_toolchain_cache_readiness(root=root).ready
+        )
+
+    def get_readiness_prompt(self) -> tuple[str, bool]:
+        if not self._is_setup_ready():
+            return ('Setup Required', False)
+        if self.pkg_info is None:
+            return ('Select Update PKG', False)
+        if self.pkg_info.role in ('base', 'update'):
+            return ('Use Game Merger First', False)
+        if self.deluxe_path is None:
+            return ('Select or Download RB4DX', False)
+        res = evaluate_compatibility('rb4dx_standalone', [self.pkg_info], self.current_profile())
+        if res.level not in ('ok', 'warn'):
+            return (res.badge or 'Incompatible PKG', False)
+        return ('Ready to Build', True)
+
     def refresh_readiness(self):
         """Re-evaluate readiness and button states after first-time setup or BYO packager import."""
         self._refresh_eboot_cache_label()
@@ -351,7 +380,7 @@ class UpdaterTab(QWidget):
                 self.status_message.emit('Separate Base/Update PKG detected — use Tab 2 (Game Merger) to merge first.')
         self._refresh_state()
 
-    def _refresh_state(self):
+    def _refresh_state(self, *, emit_readiness=True):
         # Evaluate compatibility for single standalone RB4DX workflow
         if self.pkg_info is None:
             self.compat_badge.set_state('idle', 'Awaiting PKG', 'Drop a merged RB4 v02.21 PKG.')
@@ -394,6 +423,8 @@ class UpdaterTab(QWidget):
         self.browse_dx_zip_btn.setEnabled(not busy)
         self.browse_dx_dir_btn.setEnabled(not busy)
         self.build_btn.setEnabled(can_build and not busy)
+        if emit_readiness:
+            self.readiness_changed.emit()
 
     def _on_pkg_dropped(self, paths):
         if paths:
@@ -709,7 +740,7 @@ class UpdaterTab(QWidget):
         self._worker = None
         self.cancel_btn.setEnabled(False)
         self.busy_changed.emit(False)
-        self._refresh_state()
+        self._refresh_state(emit_readiness=False)
 
     def _open_output(self):
         if self.last_output_dir and self.last_output_dir.exists():

@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (
     QPushButton, QVBoxLayout, QWidget,
 )
 from ..common import ROOT
+from .byo import check_toolchain_cache_readiness, is_packager_installed
 from .inspector import (
     evaluate_compatibility, format_pkg_summary, inspect_pkg_file,
     resolve_profile_for_pkgs, route_dropped_game_pkgs,
@@ -94,16 +95,18 @@ class GameMergerTab(QWidget):
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
     task_state_changed = Signal(str, str)
+    readiness_changed = Signal()
     busy_changed = Signal(bool)
     deluxe_source_changed = Signal(str, str)  # (path, nightly_badge_text)
     build_pkg_created = Signal(str)
     send_to_lan_requested = Signal(str)
 
-    def __init__(self, settings, *, app_root=None, nightly_downloader=None, parent=None):
+    def __init__(self, settings, *, app_root=None, nightly_downloader=None, readiness_provider=None, parent=None):
         super().__init__(parent)
         self.settings = settings
         self._app_root = Path(app_root) if app_root is not None else None
         self._nightly_downloader = nightly_downloader
+        self._readiness_provider = readiness_provider
         self.base_pkg = None
         self.update_pkg = None
         self.deluxe_path = None
@@ -268,6 +271,41 @@ class GameMergerTab(QWidget):
             data['saved_deluxe_source'] = str(self.deluxe_path)
         return data
 
+    def _is_setup_ready(self) -> bool:
+        if self._readiness_provider is not None:
+            status = self._readiness_provider()
+            if status is not None:
+                return bool(status.packager.ready and status.toolchain.ready)
+        root = self._effective_root()
+        packager = self.settings.get('last_packager')
+        return bool(
+            is_packager_installed(root=root, configured_path=packager)
+            and check_toolchain_cache_readiness(root=root).ready
+        )
+
+    def get_readiness_prompt(self) -> tuple[str, bool]:
+        if not self._is_setup_ready():
+            return ('Setup Required', False)
+        if self.base_pkg is None and self.update_pkg is None:
+            return ('Select Base & Update PKGs', False)
+        if self.base_pkg is None:
+            return ('Select Base PKG', False)
+        if self.update_pkg is None:
+            return ('Select Update PKG', False)
+        apply_dx = self.apply_rb4dx_cb.isChecked()
+        if apply_dx and not self.deluxe_path:
+            return ('Select or Download RB4DX', False)
+        mode = (
+            ('rb4dx_standalone' if self.standalone_app_cb.isChecked() else 'rb4dx_patch')
+            if apply_dx else 'universal_merge'
+        )
+        active = self._active_pkgs()
+        profile_id = resolve_profile_for_pkgs(active, fallback=self.settings.get('profile_id', 'us-02.21'))
+        res = evaluate_compatibility(mode, active, profile_id)
+        if res.level not in ('ok', 'warn'):
+            return (res.badge or 'Incompatible PKG Pair', False)
+        return ('Ready to Merge RB4DX', True) if apply_dx else ('Ready to Merge', True)
+
     def refresh_readiness(self):
         """Re-evaluate readiness and button states (called after first-time setup or BYO import)."""
         if self._deluxe_missing_on_disk():
@@ -405,7 +443,7 @@ class GameMergerTab(QWidget):
         self.busy_changed.emit(False)
         self._refresh_state()
 
-    def _refresh_state(self):
+    def _refresh_state(self, *, emit_readiness=True):
         apply_dx = self.apply_rb4dx_cb.isChecked()
         self.dx_row_widget.setVisible(apply_dx)
         if apply_dx:
@@ -434,6 +472,8 @@ class GameMergerTab(QWidget):
 
         can_run = res.level in ('ok', 'warn') and not busy and not missing_dx
         self.merge_btn.setEnabled(can_run)
+        if emit_readiness:
+            self.readiness_changed.emit()
 
     def _handle_worker_log(self, line):
         if line.strip().startswith('WARNING:'):
@@ -550,7 +590,7 @@ class GameMergerTab(QWidget):
         self._worker = None
         self.cancel_btn.setEnabled(self._nightly_worker is not None)
         self.busy_changed.emit(False)
-        self._refresh_state()
+        self._refresh_state(emit_readiness=False)
 
     def _open_output(self):
         if self.last_output_dir and self.last_output_dir.exists():

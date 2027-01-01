@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from ..common import ROOT
+from .byo import check_toolchain_cache_readiness, is_packager_installed
 from .dlc import (
     build_dlc_merged_pkgs, dlc_item_matches_filter, export_song_list,
     inspect_dlc_pkg, is_rivals_expansion_cid, next_content_id,
@@ -26,14 +27,17 @@ class DlcMergerTab(QWidget):
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
     task_state_changed = Signal(str, str)
+    readiness_changed = Signal()
     busy_changed = Signal(bool)
     settings_changed = Signal()
     build_pkg_created = Signal(str)
     send_to_lan_requested = Signal(str)
 
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, *, app_root=None, readiness_provider=None, parent=None):
         super().__init__(parent)
         self.settings = settings
+        self._app_root = Path(app_root) if app_root is not None else None
+        self._readiness_provider = readiness_provider
         self.items = []
         self.last_output_dir = None
         self.last_output_pkg = None
@@ -170,6 +174,28 @@ class DlcMergerTab(QWidget):
             'dlc_pack_title': self.title_edit.text().strip(),
             'dlc_max_split_gib': self.split_spin.value(),
         }
+
+    def _is_setup_ready(self) -> bool:
+        if self._readiness_provider is not None:
+            status = self._readiness_provider()
+            if status is not None:
+                return bool(status.packager.ready and status.toolchain.ready)
+        root = self._app_root if self._app_root is not None else ROOT
+        packager = self.settings.get('last_packager')
+        return bool(
+            is_packager_installed(root=root, configured_path=packager)
+            and check_toolchain_cache_readiness(root=root).ready
+        )
+
+    def get_readiness_prompt(self) -> tuple[str, bool]:
+        if not self._is_setup_ready():
+            return ('Setup Required', False)
+        if not self.items:
+            return ('Add DLC PKGs', False)
+        kept = [it for it in self.items if it.keep and not it.error and not is_rivals_expansion_cid(it.content_id)]
+        if not kept:
+            return ('Select Mergeable DLC', False)
+        return ('Ready to Merge DLC', True)
 
     def refresh_readiness(self):
         """Re-evaluate DLC tab readiness/buttons after first-time setup or BYO packager import."""
@@ -355,7 +381,7 @@ class DlcMergerTab(QWidget):
             self.items[row].keep = item.checkState() == Qt.Checked
             self._update_summary()
 
-    def _update_summary(self):
+    def _update_summary(self, *, emit_readiness=True):
         kept = [it for it in self.items if it.keep and not it.error and not is_rivals_expansion_cid(it.content_id)]
         excluded = sum(1 for it in self.items if it.is_entitlement and not it.keep)
         dupes = sum(1 for it in self.items if it.duplicate_songs)
@@ -370,6 +396,8 @@ class DlcMergerTab(QWidget):
             )
         self.export_btn.setEnabled(bool(self.items))
         self.build_btn.setEnabled(bool(kept) and self._build_worker is None)
+        if emit_readiness:
+            self.readiness_changed.emit()
 
     def _remove_selected(self):
         rows = sorted({idx.row() for idx in self.table.selectionModel().selectedRows()}, reverse=True)
@@ -492,7 +520,7 @@ class DlcMergerTab(QWidget):
         self._build_worker = None
         self.cancel_btn.setEnabled(False)
         self.busy_changed.emit(False)
-        self._update_summary()
+        self._update_summary(emit_readiness=False)
 
     def _open_output(self):
         if self.last_output_dir and self.last_output_dir.exists():

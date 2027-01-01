@@ -19,10 +19,11 @@ import zipfile
 from rb4builder import common, setup
 from rb4builder.gui import GUI_VERSION
 from rb4builder.gui.lan_sender import (
-    SingleFilePkgServer, TransferCancelledError, build_rpi_install_payload,
-    detect_local_lan_ip, find_latest_dist_pkg, normalize_remote_dir,
-    parse_byte_range, push_to_remote_package_installer, test_ftp_connection,
-    upload_pkg_via_ftp,
+    DiscoveredConsole, SingleFilePkgServer, TransferCancelledError,
+    build_ddp_search_packet, build_rpi_install_payload, detect_local_lan_ip,
+    discover_consoles_on_lan, find_latest_dist_pkg, format_discovered_console,
+    normalize_remote_dir, parse_byte_range, parse_ddp_response,
+    push_to_remote_package_installer, test_ftp_connection, upload_pkg_via_ftp,
 )
 from rb4builder.gui.settings import load_settings, resolve_settings_path, save_settings
 
@@ -131,15 +132,15 @@ class PortableModeIsolationTests(unittest.TestCase):
         self.assertIn("'rb4builder.gui.lan_sender'", spec_text)
         self.assertIn("'rb4builder.gui.tab_lan'", spec_text)
 
-        # Version 0.4.1 consistency everywhere
-        self.assertEqual(GUI_VERSION, '0.4.1')
-        self.assertIn('#define AppVersion "0.4.1"', iss_text)
-        self.assertIn("$appVersion = '0.4.1'", workflow_text)
+        # Version 0.4.2 consistency everywhere
+        self.assertEqual(GUI_VERSION, '0.4.2')
+        self.assertIn('#define AppVersion "0.4.2"', iss_text)
+        self.assertIn("$appVersion = '0.4.2'", workflow_text)
         vi_spec = importlib.util.spec_from_file_location('packaging_version_info_check', REPO_ROOT / 'packaging/version_info.py')
         vi_mod = importlib.util.module_from_spec(vi_spec)
         vi_spec.loader.exec_module(vi_mod)
         with patch.dict(os.environ, {'APP_VERSION': ''}):
-            self.assertEqual(vi_mod.read_app_version(REPO_ROOT), '0.4.1')
+            self.assertEqual(vi_mod.read_app_version(REPO_ROOT), '0.4.2')
 
 
 class LanHttpServerAndRpiTests(unittest.TestCase):
@@ -640,7 +641,7 @@ class LanFtpAndGuiTests(unittest.TestCase):
                 ))
             self.assertEqual(win.log_drawer.status_label.text(), 'Connected to 192.168.6.22:2121')
             self.assertNotIn('#fca5a5', win.log_drawer.status_label.styleSheet())
-            self.assertEqual(win.log_drawer.progress_bar.text(), 'Connected')
+            self.assertEqual(win.log_drawer.progress_bar.text(), 'Ready to Send')
             self.assertEqual(lan.lan_ip_edit.text(), '192.168.6.15')
 
             # 7. Editing Console IP triggers auto-detect when user hasn't manually overridden LAN IP
@@ -648,6 +649,148 @@ class LanFtpAndGuiTests(unittest.TestCase):
                 lan.console_ip_edit.setText('192.168.9.55')
                 lan.console_ip_edit.editingFinished.emit()
             self.assertEqual(lan.lan_ip_edit.text(), '192.168.9.10')
+        finally:
+            win.close()
+            app.processEvents()
+
+    def test_ps4_ps5_ddp_parsing_discovery_fallback_sorting_and_scan_lan_ui(self):
+        # 1. DDP packet construction & response parsing (PS4 200 Ok + PS5 620 Server Standby)
+        pkt_ps4 = build_ddp_search_packet('00020020')
+        self.assertIn(b'SRCH * HTTP/1.1', pkt_ps4)
+        self.assertIn(b'device-discovery-protocol-version:00020020', pkt_ps4)
+
+        ps4_raw = (
+            b'HTTP/1.1 200 Ok\r\n'
+            b'host-id:112233445566\r\n'
+            b'host-type:PS4\r\n'
+            b'host-name:PS4-Pro\r\n'
+            b'host-request-port:997\r\n\r\n'
+        )
+        ps4 = parse_ddp_response(ps4_raw, '192.168.6.45', default_console_type='PS4')
+        self.assertIsNotNone(ps4)
+        self.assertEqual(ps4.console_type, 'PS4')
+        self.assertEqual(ps4.host_name, 'PS4-Pro')
+        self.assertEqual(ps4.power_state, 'Awake')
+        self.assertEqual(ps4.source, 'ddp')
+
+        ps5_standby_raw = (
+            b'HTTP/1.1 620 Server Standby\r\n'
+            b'host-type:PS5\r\n'
+            b'host-name:PS5-902\r\n\r\n'
+        )
+        ps5_sb = parse_ddp_response(ps5_standby_raw, '192.168.6.30', default_console_type='PS5')
+        self.assertIsNotNone(ps5_sb)
+        self.assertEqual(ps5_sb.console_type, 'PS5')
+        self.assertEqual(ps5_sb.host_name, 'PS5-902')
+        self.assertEqual(ps5_sb.power_state, 'Standby')
+        self.assertEqual(format_discovered_console(ps5_sb), 'PS5-902 · 192.168.6.30 (Standby / FTP not running)')
+        self.assertIsNone(parse_ddp_response(b'NOT_HTTP_GARBAGE', '192.168.6.99'))
+
+        # 2. Formatting helper matches expected UI labels
+        ps5_ftp = DiscoveredConsole(
+            ip='192.168.6.22', console_type='PS5', host_name='PS5-410',
+            power_state='Awake', ftp_ports=[2121], rpi_available=False, source='ddp+tcp',
+        )
+        self.assertEqual(format_discovered_console(ps5_ftp), 'PS5-410 · 192.168.6.22 (FTP :2121 ready)')
+        tcp_both = DiscoveredConsole(
+            ip='192.168.6.45', console_type='Console', host_name='',
+            power_state='Awake', ftp_ports=[2121], rpi_available=True, source='tcp',
+        )
+        self.assertEqual(format_discovered_console(tcp_both), 'Console · 192.168.6.45 (FTP :2121 · RPI :12800)')
+
+        # 3. Rejects Tailscale CGNAT (100.64.0.0/10) and loopback as scan local_ip
+        with self.assertRaisesRegex(RuntimeError, 'RFC 1918'):
+            discover_consoles_on_lan(local_ip='100.100.50.12')
+        with self.assertRaisesRegex(RuntimeError, 'RFC 1918'):
+            discover_consoles_on_lan(local_ip='127.0.0.1')
+
+        # 4. DDP finds Standby PS5 (no FTP) -> triggers /24 fallback sweep, deduplicates, skips local_ip, sorts active first
+        probed_ips = []
+
+        def fake_ddp(local_ip, cancel_event=None):
+            return [
+                DiscoveredConsole(ip='192.168.6.30', console_type='PS5', host_name='PS5-902', power_state='Standby', source='ddp'),
+            ]
+
+        def fake_tcp_probe(ip, cancel_event=None):
+            probed_ips.append(ip)
+            if ip == '192.168.6.22':
+                return ([1337], False, '220 etaHEN FTP')
+            if ip == '192.168.6.45':
+                return ([2121], True, '220 GoldHEN FTP')
+            return ([], False, '')
+
+        found = discover_consoles_on_lan(
+            local_ip='192.168.6.10',
+            subnet_fallback=True,
+            ddp_scanner=fake_ddp,
+            tcp_prober=fake_tcp_probe,
+            max_workers=16,
+        )
+        self.assertNotIn('192.168.6.10', probed_ips)  # local_ip skipped
+        self.assertEqual([c.ip for c in found], ['192.168.6.22', '192.168.6.45', '192.168.6.30'])
+        self.assertEqual(found[0].console_type, 'PS5')
+        self.assertEqual(found[0].preferred_ftp_port, 1337)
+        self.assertEqual(found[1].console_type, 'PS4')
+        self.assertTrue(found[1].rpi_available)
+        self.assertEqual(found[2].power_state, 'Standby')
+
+        # 5. Zero background LAN discovery on MainWindow startup + Scan LAN UI auto-fill & readiness transition
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from rb4builder.gui.main_window import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with patch('rb4builder.gui.lan_sender._scan_ddp_udp', side_effect=AssertionError('No startup scan allowed')):
+            win = MainWindow(
+                settings_path=self.tmp / 'scan-ui-settings.json',
+                app_root=self.tmp,
+                dotnet_detector=lambda: '8.0.404',
+            )
+        try:
+            lan = win.lan_tab
+            pkg = self.tmp / 'test_game.pkg'
+            pkg.write_bytes(b'\x7fCNT' + b'\x00' * 1024)
+
+            win.tabs.setCurrentWidget(lan)
+            lan.console_ip_edit.setText('')
+            lan.set_selected_pkg(pkg)
+            self.assertEqual(win.log_drawer.progress_bar.text(), 'Enter or Scan Console IP')
+
+            # Inject deterministic scanner returning 1 active etaHEN PS5 + 1 standby PS5
+            lan._lan_scanner = lambda **kw: [
+                DiscoveredConsole(
+                    ip='192.168.6.22', console_type='PS5', host_name='PS5-410',
+                    power_state='Awake', ftp_ports=[1337], rpi_available=False, source='ddp+tcp',
+                ),
+                DiscoveredConsole(
+                    ip='192.168.6.30', console_type='PS5', host_name='PS5-902',
+                    power_state='Standby', ftp_ports=[], rpi_available=False, source='ddp',
+                ),
+            ]
+            with patch('rb4builder.gui.tab_lan.detect_local_lan_ip', return_value='192.168.6.15'):
+                lan.start_lan_scan()
+                deadline = time.monotonic() + 5.0
+                while lan._scan_worker is not None and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.02)
+                app.processEvents()
+
+            self.assertFalse(lan.discovered_row_widget.isHidden())
+            self.assertEqual(lan.discovered_combo.count(), 2)
+            # Single active FTP/RPI console auto-selected -> fills Console IP, FTP Port 1337, Local LAN IP, & Ready to Send
+            self.assertEqual(lan.console_ip_edit.text(), '192.168.6.22')
+            self.assertEqual(lan.ftp_port_spin.value(), 1337)
+            self.assertEqual(lan.lan_ip_edit.text(), '192.168.6.15')
+            self.assertEqual(win.log_drawer.progress_bar.text(), 'Ready to Send')
+            self.assertTrue(win.log_drawer.telemetry_label.isHidden())
+
+            # HTTP Server Active prompt while serving, returning to Ready to Send when stopped
+            lan.http_port_spin.setValue(18091)
+            lan.start_http_server(bind_host='127.0.0.1')
+            self.assertEqual(win.log_drawer.progress_bar.text(), 'HTTP Server Active')
+            lan.stop_http_server()
+            self.assertEqual(win.log_drawer.progress_bar.text(), 'Ready to Send')
         finally:
             win.close()
             app.processEvents()

@@ -385,6 +385,7 @@ class CollapsibleSection(QWidget):
 class CollapsibleLogDrawer(QWidget):
     """Persistent single-line status + live telemetry + progress bar with collapsed-by-default log drawer."""
     toggled = Signal(bool)
+    cleared = Signal()
 
     def __init__(self, expanded=False, *, app_root=None, app_version=GUI_VERSION, parent=None):
         super().__init__(parent)
@@ -516,6 +517,7 @@ class CollapsibleLogDrawer(QWidget):
         self.log_view.clear()
         if self._run_started_mono is None:
             self.set_idle_state('Ready', 'Ready.')
+        self.cleared.emit()
 
     def copy_diagnostics_to_clipboard(self):
         """Copy scrubbed diagnostics summary + recent log tail to clipboard with brief feedback."""
@@ -532,7 +534,25 @@ class CollapsibleLogDrawer(QWidget):
         self._copy_reset_timer.start()
         return payload
 
+    def _set_progress_readiness_style(self, state: str):
+        if self.progress_bar.property('readinessState') != state:
+            self.progress_bar.setProperty('readinessState', state)
+            self.progress_bar.style().unpolish(self.progress_bar)
+            self.progress_bar.style().polish(self.progress_bar)
+
+    def set_readiness_state(self, label: str, ready: bool):
+        """Show context-aware idle readiness on the progress bar and clear stale Elapsed telemetry."""
+        if self._run_started_mono is None:
+            self._telemetry_timer.stop()
+            self.telemetry_label.clear()
+            self.telemetry_label.setVisible(False)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(100 if ready else 0)
+        self.progress_bar.setFormat(str(label or 'Ready'))
+        self._set_progress_readiness_style('ready' if ready else 'waiting')
+
     def set_progress(self, current, total, label=''):
+        self._set_progress_readiness_style('')
         self.status_label.setStyleSheet('color: #cbd5e1; font-weight: 600;')
         if total and total > 0:
             pct = max(0, min(100, int(round(current * 100 / total))))
@@ -550,6 +570,7 @@ class CollapsibleLogDrawer(QWidget):
 
     def set_completed_state(self, label: str = 'Ready', status_text: str | None = None):
         """Display a clean human-readable completion label instead of 'X/X (100%)'."""
+        self._set_progress_readiness_style('')
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self.progress_bar.setFormat(str(label or 'Ready'))
@@ -559,6 +580,7 @@ class CollapsibleLogDrawer(QWidget):
 
     def set_failed_state(self, label: str = 'Failed', status_text: str | None = None):
         """Display a clean failure label on the progress bar."""
+        self._set_progress_readiness_style('')
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat(str(label or 'Failed'))
@@ -568,6 +590,7 @@ class CollapsibleLogDrawer(QWidget):
 
     def set_canceled_state(self, label: str = 'Canceled', status_text: str | None = None):
         """Display a clean canceled label on the progress bar."""
+        self._set_progress_readiness_style('')
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat(str(label or 'Canceled'))
@@ -581,6 +604,7 @@ class CollapsibleLogDrawer(QWidget):
         self._run_started_mono = None
         self.telemetry_label.clear()
         self.telemetry_label.setVisible(False)
+        self._set_progress_readiness_style('waiting')
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setFormat(str(label or 'Ready'))

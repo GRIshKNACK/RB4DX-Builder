@@ -229,6 +229,25 @@ QProgressBar::chunk {
     border-radius: 5px;
 }
 
+QProgressBar[readinessState="ready"] {
+    border-color: #10b981;
+    color: #ecfdf5;
+}
+
+QProgressBar[readinessState="ready"]::chunk {
+    background: qlineargradient(
+        x1: 0, y1: 0, x2: 1, y2: 0,
+        stop: 0.0 #047857,
+        stop: 1.0 #10b981
+    );
+    border-radius: 5px;
+}
+
+QProgressBar[readinessState="waiting"] {
+    border-color: #242f45;
+    color: #94a3b8;
+}
+
 QCheckBox {
     spacing: 8px;
     color: #cbd5e1;

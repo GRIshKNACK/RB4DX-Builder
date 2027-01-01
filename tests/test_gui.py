@@ -1584,10 +1584,10 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parents[1]
 
-        # 1. Version bump check (0.4.1)
-        self.assertEqual(GUI_VERSION, '0.4.1')
+        # 1. Version bump check (0.4.2)
+        self.assertEqual(GUI_VERSION, '0.4.2')
         iss_text = (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8')
-        self.assertIn('#define AppVersion "0.4.1"', iss_text)
+        self.assertIn('#define AppVersion "0.4.2"', iss_text)
 
         # 2. Username / home-path scrubbing + build-report summary + 100-line tail in Copy Diagnostics
         dirty = (
@@ -1916,15 +1916,15 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parents[1]
 
-        # 1. Version 0.4.1 consistency across GUI, version_info, Inno Setup, and workflow
-        self.assertEqual(GUI_VERSION, '0.4.1')
-        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_041', repo_root / 'packaging/version_info.py')
+        # 1. Version 0.4.2 consistency across GUI, version_info, Inno Setup, and workflow
+        self.assertEqual(GUI_VERSION, '0.4.2')
+        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_042', repo_root / 'packaging/version_info.py')
         vi_helper = importlib.util.module_from_spec(vi_spec)
         vi_spec.loader.exec_module(vi_helper)
         with os.environ.get('APP_VERSION') and patch.dict(os.environ, {'APP_VERSION': ''}) or patch.dict(os.environ, {}, clear=False):
-            self.assertEqual(vi_helper.read_app_version(repo_root), '0.4.1')
-        self.assertIn('#define AppVersion "0.4.1"', (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8'))
-        self.assertIn("$appVersion = '0.4.1'", (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8'))
+            self.assertEqual(vi_helper.read_app_version(repo_root), '0.4.2')
+        self.assertIn('#define AppVersion "0.4.2"', (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8'))
+        self.assertIn("$appVersion = '0.4.2'", (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8'))
 
         # 2. Content ID auto-increment helper (default, custom prefix, rollover, no-digits)
         cid_0001 = 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'
@@ -2338,16 +2338,24 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
         )
         try:
             pb = win.log_drawer.progress_bar
-            self.assertEqual(pb.text(), 'Ready')
+            # Fresh app_root missing packager + toolchain -> active tab (RB4DX Updater) shows 'Setup Required'
+            self.assertEqual(pb.text(), 'Setup Required')
+            self.assertEqual(pb.value(), 0)
 
-            # 1. First-time setup finishes -> 'Toolkit Ready' (never stuck at '5/5 (100%)')
+            # Stage BYO orbis-pub-cmd.exe so setup completion brings readiness to full ready state
+            packager_exe = app_root / 'inputs/tools/orbis-pub-cmd.exe'
+            packager_exe.parent.mkdir(parents=True, exist_ok=True)
+            packager_exe.write_bytes(b'MZ')
+
+            # 1. First-time setup finishes -> transitions directly to active tab readiness (never '5/5 (100%)')
             win.byo_card.start_first_time_setup()
             deadline = time.monotonic() + 5.0
             while win.byo_card._setup_worker is not None and time.monotonic() < deadline:
                 app.processEvents()
                 time.sleep(0.02)
             app.processEvents()
-            self.assertEqual(pb.text(), 'Toolkit Ready')
+            self.assertEqual(pb.text(), 'Select Update PKG')
+            self.assertEqual(win.log_drawer.status_label.text(), 'Native toolchain cache ready.')
             self.assertNotIn('5/5', pb.text())
 
             # 2. Single-step / byte-percentage progress uses clean '%p%' (never '0/1' or '42/100')
@@ -2358,7 +2366,27 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             win.log_drawer.set_progress(0, 1, 'Starting...')
             self.assertEqual(pb.text(), '0%')
 
-            # 3. Nightly RB4DX download finishes -> 'Nightly Ready' (never '1/1 (100%)')
+            # 3. Context-aware Game Merger readiness + Nightly download transition
+            cid_us = 'UP8802-CUSA02084_00-ROCKBAND4PS40000'
+            base_pkg = _write_fake_pkg(
+                self.tmp / 'rb4_base_ready.pkg', cid_us,
+                {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'},
+            )
+            upd_pkg = _write_fake_pkg(
+                self.tmp / 'rb4_upd_ready.pkg', cid_us,
+                {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+            )
+            win.tabs.setCurrentWidget(win.merger_tab)
+            self.assertEqual(pb.text(), 'Select Base & Update PKGs')
+            win.merger_tab._handle_drop([base_pkg], 'base')
+            self.assertEqual(pb.text(), 'Select Update PKG')
+            win.merger_tab._handle_drop([upd_pkg], 'update')
+            self.assertEqual(pb.text(), 'Ready to Merge')
+            win.merger_tab.apply_rb4dx_cb.setChecked(True)
+            self.assertEqual(pb.text(), 'Select or Download RB4DX')
+
+            # Nightly RB4DX download finishes -> directly shows 'Ready to Merge RB4DX', clears stale Elapsed,
+            # and preserves the left status text ('RB4DX-PS4.zip · Nightly updated (...)')
             win.merger_tab._nightly_downloader = lambda **kw: nightly_mod.download_nightly_rb4dx_to_inputs(
                 app_root=kw['app_root'],
                 fetcher=lambda _u: rel_payload,
@@ -2373,16 +2401,35 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
                 app.processEvents()
                 time.sleep(0.02)
             app.processEvents()
-            self.assertEqual(pb.text(), 'Nightly Ready')
+            self.assertEqual(pb.text(), 'Ready to Merge RB4DX')
             self.assertNotIn('1/1', pb.text())
+            self.assertNotEqual(pb.text(), 'Nightly Ready')
+            self.assertEqual(win.log_drawer.telemetry_label.text(), '')
+            self.assertTrue(win.log_drawer.telemetry_label.isHidden())
+            self.assertIn('Nightly updated', win.log_drawer.status_label.text())
+
+            # Unchecking RB4DX immediately switches footer to 'Ready to Merge'
+            win.merger_tab.apply_rb4dx_cb.setChecked(False)
+            self.assertEqual(pb.text(), 'Ready to Merge')
+
+            # Tab switching updates footer bar immediately across all 5 tabs
+            win.tabs.setCurrentWidget(win.dlc_tab)
+            self.assertEqual(pb.text(), 'Add DLC PKGs')
+            win.tabs.setCurrentWidget(win.lan_tab)
+            self.assertEqual(pb.text(), 'Select PKG to Send')
+            win.tabs.setCurrentWidget(win.utilities_tab)
+            self.assertEqual(pb.text(), 'Ready')
+            win.tabs.setCurrentWidget(win.merger_tab)
+            self.assertEqual(pb.text(), 'Ready to Merge')
 
             # 4. Starting a subsequent multi-step job restores active numeric formatting
             win.log_drawer.set_progress(2, 6, 'Extracting update...')
             self.assertEqual(pb.text(), '2/6 (33%)')
 
-            # 5. Completion/failure/cancel transitions across all remaining tabs
+            # 5. Major completion/failure/cancel transitions are preserved across tabs
             out_dir = self.tmp / 'fake-out'
             out_dir.mkdir()
+            (out_dir / 'built.pkg').write_bytes(b'\x7fCNT' + b'\x00' * 128)
             win.merger_tab._on_done(out_dir)
             self.assertEqual(pb.text(), 'Build Complete')
 
@@ -2411,7 +2458,9 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             win.utilities_tab._on_verify_done(PkgVerifyResult(ok=False, exit_code=1, output='Corrupt', summary='Fail'))
             self.assertEqual(pb.text(), 'Failed')
 
-            # 6. Clicking Clear resets progress bar to 'Ready' (value 0) and clears stale Elapsed label
+            # 6. Clicking Clear clears sticky badge, resets Elapsed, and syncs to active tab readiness
+            win.tabs.setCurrentWidget(win.utilities_tab)
+            win.utilities_tab.inspected_pkg_path = None
             win.log_drawer.start_activity(work_root=self.tmp)
             win.log_drawer.stop_activity()
             self.assertFalse(win.log_drawer.telemetry_label.isHidden())

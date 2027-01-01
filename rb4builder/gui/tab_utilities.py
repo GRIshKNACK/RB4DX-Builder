@@ -29,6 +29,7 @@ class UtilitiesTab(QWidget):
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
     task_state_changed = Signal(str, str)
+    readiness_changed = Signal()
     busy_changed = Signal(bool)
 
     def __init__(self, settings, *, app_root=None, update_fetcher=None, parent=None):
@@ -290,7 +291,17 @@ class UtilitiesTab(QWidget):
     def _resolved_packager(self):
         return resolve_packager_exe(self.settings.get('last_packager'), root=self._app_root)
 
-    def refresh_packager_availability(self):
+    def get_readiness_prompt(self) -> tuple[str, bool]:
+        has_pkg = (
+            self.inspected_pkg_path is not None
+            and self.inspected_result is not None
+            and not self.inspected_result.pkg_info.error
+        )
+        if has_pkg:
+            return ('Ready to Verify', True)
+        return ('Ready', False)
+
+    def refresh_packager_availability(self, *, emit_readiness=True):
         has_pkg = self.inspected_pkg_path is not None and self.inspected_result is not None and not self.inspected_result.pkg_info.error
         busy = self._hash_worker is not None or self._verify_worker is not None or self._inspect_worker is not None
         packager = self._resolved_packager()
@@ -313,6 +324,8 @@ class UtilitiesTab(QWidget):
             self.verify_pkg_btn.setEnabled(has_pkg and not busy)
             self.verify_pkg_btn.setToolTip(f'Run {packager.name} img_verify on the loaded PKG.')
             self.inspector_byo_hint.setVisible(False)
+        if emit_readiness:
+            self.readiness_changed.emit()
 
     def _on_inspector_dropped(self, paths):
         if paths:
@@ -456,7 +469,7 @@ class UtilitiesTab(QWidget):
     def _clear_hash_worker(self):
         self._hash_worker = None
         self.busy_changed.emit(False)
-        self.refresh_packager_availability()
+        self.refresh_packager_availability(emit_readiness=False)
 
     def _copy_sha256(self):
         if not self.computed_sha256:
@@ -529,7 +542,7 @@ class UtilitiesTab(QWidget):
     def _clear_verify_worker(self):
         self._verify_worker = None
         self.busy_changed.emit(False)
-        self.refresh_packager_availability()
+        self.refresh_packager_availability(emit_readiness=False)
 
     # --- App Update Checker ---
 

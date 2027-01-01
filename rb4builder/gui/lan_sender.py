@@ -1,5 +1,6 @@
-"""Zero-dependency LAN PKG transfer backend (FTP uploader, Range-capable HTTP server, & RPI push)."""
-from dataclasses import dataclass
+"""Zero-dependency LAN PKG transfer backend (FTP uploader, Range-capable HTTP server, RPI push, & LAN discovery)."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 import ftplib
@@ -7,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import socket
 import threading
 import time
@@ -20,6 +22,10 @@ PS5_ETAHEN_FTP_PORT = 1337
 DEFAULT_FTP_DIR = '/data/pkg/'
 DEFAULT_HTTP_PORT = 8088
 DEFAULT_RPI_PORT = 12800
+DDP_PS4_PORT = 987
+DDP_PS5_PORT = 9302
+DDP_PS4_PROTOCOL_VERSION = '00020020'
+DDP_PS5_PROTOCOL_VERSION = '00030010'
 DEFAULT_FTP_CHUNK_SIZE = 512 * 1024  # 512 KiB
 DEFAULT_HTTP_CHUNK_SIZE = 512 * 1024  # 512 KiB
 MIB = 1024 ** 2
@@ -78,6 +84,47 @@ class RpiPushResult:
     task_id: str = ''
     raw_body: str = ''
     message: str = ''
+
+
+@dataclass
+class DiscoveredConsole:
+    ip: str
+    console_type: str = 'Console'  # 'PS5', 'PS4', or 'Console'
+    host_name: str = ''
+    power_state: str = ''          # 'Awake', 'Standby', or ''
+    ftp_ports: list[int] = field(default_factory=list)
+    rpi_available: bool = False
+    ftp_banner: str = ''
+    source: str = ''               # 'ddp', 'tcp', or 'ddp+tcp'
+
+    @property
+    def preferred_ftp_port(self) -> int | None:
+        if DEFAULT_FTP_PORT in self.ftp_ports:
+            return DEFAULT_FTP_PORT
+        if PS5_ETAHEN_FTP_PORT in self.ftp_ports:
+            return PS5_ETAHEN_FTP_PORT
+        return self.ftp_ports[0] if self.ftp_ports else None
+
+    @property
+    def has_active_service(self) -> bool:
+        return bool(self.ftp_ports or self.rpi_available)
+
+
+def format_discovered_console(console: DiscoveredConsole) -> str:
+    """Format a DiscoveredConsole cleanly for the LAN Sender selector."""
+    name = (console.host_name or '').strip() or (console.console_type or 'Console')
+    services = [f'FTP :{p}' for p in console.ftp_ports]
+    if console.rpi_available:
+        services.append(f'RPI :{DEFAULT_RPI_PORT}')
+    if len(services) == 1:
+        status = f'{services[0]} ready'
+    elif len(services) > 1:
+        status = ' · '.join(services)
+    elif console.power_state == 'Standby':
+        status = 'Standby / FTP not running'
+    else:
+        status = 'FTP not running'
+    return f'{name} · {console.ip} ({status})'
 
 
 def format_eta(seconds: float | None) -> str:
@@ -896,3 +943,312 @@ def push_to_remote_package_installer(
         raw_body=raw_text,
         message=msg,
     )
+
+
+def build_ddp_search_packet(protocol_version: str) -> bytes:
+    """Build a Sony PlayStation Device Discovery Protocol (DDP) UDP search packet."""
+    return (
+        f'SRCH * HTTP/1.1\r\n'
+        f'device-discovery-protocol-version:{protocol_version}\r\n'
+        f'\r\n'
+    ).encode('ascii')
+
+
+def parse_ddp_response(
+    raw_bytes: bytes,
+    source_ip: str,
+    *,
+    default_console_type: str = 'Console',
+) -> DiscoveredConsole | None:
+    """Parse a PlayStation DDP UDP reply (PS4 987 or PS5 9302) into a DiscoveredConsole."""
+    if not raw_bytes or not _parse_ipv4(source_ip):
+        return None
+    text = raw_bytes.decode('utf-8', errors='replace')
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    status_line = lines[0]
+    m = re.match(r'^HTTP/\d+\.\d+\s+(\d{3})\b(.*)$', status_line, flags=re.IGNORECASE)
+    if not m:
+        return None
+    code = int(m.group(1))
+    reason = m.group(2).strip().lower()
+    if code == 200:
+        power_state = 'Awake'
+    elif code == 620 or 'standby' in reason:
+        power_state = 'Standby'
+    else:
+        power_state = f'HTTP {code}'
+
+    headers = {}
+    for line in lines[1:]:
+        if ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        headers[k.strip().lower()] = v.strip()
+
+    host_type_raw = headers.get('host-type', '')
+    host_name = headers.get('host-name', '')
+    combined = f'{host_type_raw} {host_name}'.lower()
+    if 'ps5' in combined:
+        console_type = 'PS5'
+    elif 'ps4' in combined:
+        console_type = 'PS4'
+    else:
+        console_type = default_console_type
+
+    return DiscoveredConsole(
+        ip=str(_parse_ipv4(source_ip)),
+        console_type=console_type,
+        host_name=host_name,
+        power_state=power_state,
+        source='ddp',
+    )
+
+
+def _scan_ddp_udp(local_ip: str, *, listen_seconds: float = 0.7, cancel_event=None) -> list[DiscoveredConsole]:
+    """Broadcast Sony DDP probes on UDP 987 (PS4) and UDP 9302 (PS5) from an RFC 1918 local LAN IP."""
+    addr = _parse_ipv4(local_ip)
+    if addr is None or not _is_rfc1918(addr):
+        return []
+    subnet_bcast = str(ipaddress.ip_network(f'{addr}/24', strict=False).broadcast_address)
+    targets = [subnet_bcast, '255.255.255.255']
+
+    sockets = []
+    sock_defaults = {}
+    try:
+        for port, proto_ver, default_type in (
+            (DDP_PS4_PORT, DDP_PS4_PROTOCOL_VERSION, 'PS4'),
+            (DDP_PS5_PORT, DDP_PS5_PROTOCOL_VERSION, 'PS5'),
+        ):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.setblocking(False)
+            sock.bind((str(addr), 0))
+            payload = build_ddp_search_packet(proto_ver)
+            for bcast in targets:
+                try:
+                    sock.sendto(payload, (bcast, port))
+                except OSError:
+                    pass
+            sockets.append(sock)
+            sock_defaults[sock] = default_type
+
+        found = {}
+        deadline = time.monotonic() + max(0.1, float(listen_seconds))
+        while time.monotonic() < deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            remaining = max(0.02, min(0.1, deadline - time.monotonic()))
+            readable, _, _ = select.select(sockets, [], [], remaining)
+            for sock in readable:
+                try:
+                    data, sender = sock.recvfrom(4096)
+                except OSError:
+                    continue
+                sender_ip = sender[0] if sender else ''
+                if sender_ip == str(addr):
+                    continue
+                parsed = parse_ddp_response(
+                    data, sender_ip, default_console_type=sock_defaults[sock],
+                )
+                if parsed is not None:
+                    existing = found.get(parsed.ip)
+                    if existing is None or (not existing.host_name and parsed.host_name):
+                        found[parsed.ip] = parsed
+        return list(found.values())
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def probe_console_services(
+    ip: str,
+    *,
+    ftp_ports=(DEFAULT_FTP_PORT, PS5_ETAHEN_FTP_PORT),
+    rpi_port: int = DEFAULT_RPI_PORT,
+    timeout: float = 0.3,
+    cancel_event=None,
+) -> tuple[list[int], bool, str]:
+    """Probe a host for PlayStation homebrew FTP (2121, 1337) and RPI (12800) TCP services."""
+    open_ftp = []
+    rpi_open = False
+    banner = ''
+
+    for port in ftp_ports:
+        if cancel_event is not None and cancel_event.is_set():
+            return open_ftp, rpi_open, banner
+        sock = None
+        try:
+            sock = socket.create_connection((ip, int(port)), timeout=timeout)
+            sock.settimeout(min(0.25, timeout))
+            line = ''
+            try:
+                chunk = sock.recv(256)
+                if chunk:
+                    line = chunk.decode('utf-8', errors='replace').splitlines()[0].strip()
+            except OSError:
+                line = ''
+            # Skip obvious non-FTP HTTP responses on the port; accept 220 FTP banners or silent FTP accepts
+            if line and line.upper().startswith('HTTP/'):
+                continue
+            open_ftp.append(int(port))
+            if line and not banner:
+                banner = line
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    if cancel_event is None or not cancel_event.is_set():
+        sock = None
+        try:
+            sock = socket.create_connection((ip, int(rpi_port)), timeout=timeout)
+            rpi_open = True
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    return open_ftp, rpi_open, banner
+
+
+def _infer_console_type_from_banner(banner: str, ftp_ports: list[int]) -> str:
+    low = str(banner or '').lower()
+    if 'ps5' in low or 'etahen' in low or 'nexhen' in low:
+        return 'PS5'
+    if 'ps4' in low or 'goldhen' in low:
+        return 'PS4'
+    if PS5_ETAHEN_FTP_PORT in ftp_ports and DEFAULT_FTP_PORT not in ftp_ports:
+        return 'PS5'
+    return 'Console'
+
+
+def _sort_discovered_consoles(consoles: list[DiscoveredConsole]) -> list[DiscoveredConsole]:
+    def _key(c: DiscoveredConsole):
+        service_rank = 0 if c.ftp_ports else (1 if c.rpi_available else 2)
+        type_rank = 0 if c.console_type in ('PS5', 'PS4') else 1
+        power_rank = 0 if c.power_state == 'Awake' else 1
+        parsed = _parse_ipv4(c.ip)
+        ip_num = int(parsed) if parsed is not None else 0
+        return (service_rank, type_rank, power_rank, ip_num)
+
+    return sorted(consoles, key=_key)
+
+
+def discover_consoles_on_lan(
+    local_ip: str | None = None,
+    subnet_fallback: bool = True,
+    cancel_event=None,
+    *,
+    ddp_scanner=None,
+    tcp_prober=None,
+    max_workers: int = 64,
+    log_cb=None,
+    progress_cb=None,
+) -> list[DiscoveredConsole]:
+    """On-demand two-stage PS4/PS5 LAN discovery: Sony DDP broadcast + TCP FTP/RPI probe & /24 sweep.
+
+    Strictly on-demand only — never runs automatically on startup.
+    """
+    lan_ip = str(local_ip or '').strip() or detect_local_lan_ip()
+    parsed_local = _parse_ipv4(lan_ip)
+    if parsed_local is None or not _is_rfc1918(parsed_local):
+        raise RuntimeError(
+            f'Cannot scan LAN without a private RFC 1918 IPv4 interface (detected: {lan_ip or "none"}). '
+            'Connect to your local router or enter the Console IP manually.'
+        )
+
+    is_cancelled = lambda: (cancel_event is not None and cancel_event.is_set())
+    ddp_fn = ddp_scanner or _scan_ddp_udp
+    tcp_fn = tcp_prober or probe_console_services
+
+    if log_cb:
+        log_cb(f'[LAN] Scanning {ipaddress.ip_network(f"{parsed_local}/24", strict=False)} from {parsed_local}...')
+    if progress_cb:
+        progress_cb(1, 3, 'Broadcasting PlayStation DDP discovery (PS4 / PS5)...')
+
+    by_ip: dict[str, DiscoveredConsole] = {}
+    ddp_hits = ddp_fn(str(parsed_local), cancel_event=cancel_event) or []
+    for hit in ddp_hits:
+        by_ip[hit.ip] = hit
+
+    if is_cancelled():
+        raise TransferCancelledError('LAN scan canceled.')
+
+    # Stage 2a: Probe FTP/RPI ports on all DDP-discovered hosts
+    if by_ip:
+        if progress_cb:
+            progress_cb(2, 3, f'Probing FTP/RPI services on {len(by_ip)} discovered console(s)...')
+        with ThreadPoolExecutor(max_workers=min(16, len(by_ip))) as pool:
+            futs = {pool.submit(tcp_fn, ip, cancel_event=cancel_event): ip for ip in by_ip}
+            for fut in as_completed(futs):
+                ip = futs[fut]
+                try:
+                    ftp_ports, rpi_open, banner = fut.result()
+                except Exception:
+                    continue
+                entry = by_ip[ip]
+                entry.ftp_ports = sorted(set(ftp_ports), key=lambda p: (0 if p == DEFAULT_FTP_PORT else 1, p))
+                entry.rpi_available = bool(rpi_open)
+                entry.ftp_banner = banner or entry.ftp_banner
+                if entry.ftp_ports or entry.rpi_available:
+                    entry.source = 'ddp+tcp'
+
+    if is_cancelled():
+        raise TransferCancelledError('LAN scan canceled.')
+
+    has_service_via_ddp = any(c.has_active_service for c in by_ip.values())
+    if subnet_fallback and (not by_ip or not has_service_via_ddp):
+        net = ipaddress.ip_network(f'{parsed_local}/24', strict=False)
+        sweep_ips = [
+            str(host) for host in net.hosts()
+            if str(host) != str(parsed_local) and str(host) not in by_ip
+        ]
+        if log_cb:
+            log_cb(f'[LAN] Sweeping {len(sweep_ips)} hosts on {net} for FTP (:2121/:1337) & RPI (:12800)...')
+        if progress_cb:
+            progress_cb(2, 3, f'Scanning local subnet {net} for FTP/RPI...')
+
+        workers = max(1, min(int(max_workers), len(sweep_ips) or 1))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(tcp_fn, ip, cancel_event=cancel_event): ip for ip in sweep_ips}
+            for fut in as_completed(futs):
+                if is_cancelled():
+                    break
+                ip = futs[fut]
+                try:
+                    ftp_ports, rpi_open, banner = fut.result()
+                except Exception:
+                    continue
+                if ftp_ports or rpi_open:
+                    sorted_ftp = sorted(set(ftp_ports), key=lambda p: (0 if p == DEFAULT_FTP_PORT else 1, p))
+                    by_ip[ip] = DiscoveredConsole(
+                        ip=ip,
+                        console_type=_infer_console_type_from_banner(banner, sorted_ftp),
+                        host_name='',
+                        power_state='Awake',
+                        ftp_ports=sorted_ftp,
+                        rpi_available=bool(rpi_open),
+                        ftp_banner=banner or '',
+                        source='tcp',
+                    )
+
+    if is_cancelled():
+        raise TransferCancelledError('LAN scan canceled.')
+
+    results = _sort_discovered_consoles(list(by_ip.values()))
+    if progress_cb:
+        progress_cb(3, 3, f'LAN scan finished ({len(results)} console(s) found).')
+    return results

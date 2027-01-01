@@ -1,8 +1,9 @@
 """Tab 4 — LAN PKG Sender (FTP uploader to /data/pkg/ & Range-capable HTTP / Remote Package Installer)."""
 from pathlib import Path
+import threading
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 from ..common import ROOT
@@ -10,7 +11,8 @@ from .inspector import format_pkg_summary, inspect_pkg_file
 from .lan_sender import (
     DEFAULT_FTP_DIR, DEFAULT_FTP_PORT, DEFAULT_HTTP_PORT, DEFAULT_RPI_PORT,
     PS5_ETAHEN_FTP_PORT, SingleFilePkgServer, TransferCancelledError,
-    detect_local_lan_ip, find_latest_dist_pkg, format_eta, is_cgnat_or_non_lan_ip,
+    detect_local_lan_ip, discover_consoles_on_lan, find_latest_dist_pkg,
+    format_discovered_console, format_eta, is_cgnat_or_non_lan_ip,
     push_to_remote_package_installer, test_ftp_connection, upload_pkg_via_ftp,
 )
 from .widgets import (
@@ -24,21 +26,26 @@ class LanSenderTab(QWidget):
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
     task_state_changed = Signal(str, str)
+    readiness_changed = Signal()
     busy_changed = Signal(bool)
     settings_changed = Signal()
 
-    def __init__(self, settings, *, app_root=None, parent=None):
+    def __init__(self, settings, *, app_root=None, lan_scanner=None, parent=None):
         super().__init__(parent)
         self.settings = settings
         self._app_root = Path(app_root) if app_root is not None else ROOT
+        self._lan_scanner = lan_scanner
         self.selected_pkg_path = None
         self.selected_pkg_info = None
+        self.discovered_consoles = []
         self._lan_ip_user_overridden = False
         self._last_tested_console_ip = ''
 
         self._ftp_worker = None
         self._ftp_test_worker = None
         self._rpi_worker = None
+        self._scan_worker = None
+        self._scan_cancel_event = None
         self._http_server = None
         self._http_stats_timer = QTimer(self)
         self._http_stats_timer.setInterval(500)
@@ -140,6 +147,15 @@ class LanSenderTab(QWidget):
         self.console_ip_edit.setPlaceholderText('e.g. 192.168.1.50 (PS4 / PS5)')
         self.console_ip_edit.textChanged.connect(self._on_target_changed)
         self.console_ip_edit.editingFinished.connect(self._auto_refresh_lan_ip_if_allowed)
+        self.scan_lan_btn = QPushButton('Scan LAN')
+        self.scan_lan_btn.setToolTip('On-demand scan for PS4 / PS5 consoles on your local LAN (DDP + FTP/RPI probe)')
+        self.scan_lan_btn.clicked.connect(self._on_scan_lan_clicked)
+
+        console_ip_box = QHBoxLayout()
+        console_ip_box.setContentsMargins(0, 0, 0, 0)
+        console_ip_box.setSpacing(6)
+        console_ip_box.addWidget(self.console_ip_edit, 1)
+        console_ip_box.addWidget(self.scan_lan_btn)
 
         port_spin_style = 'QSpinBox { padding: 5px 6px; }'
 
@@ -203,7 +219,7 @@ class LanSenderTab(QWidget):
         lan_ip_box.addWidget(self.detect_ip_btn)
 
         grid.addWidget(_lbl('Console IP:'), 0, 0)
-        grid.addWidget(self.console_ip_edit, 0, 1)
+        grid.addLayout(console_ip_box, 0, 1)
         grid.addWidget(_lbl('FTP Port:'), 0, 2)
         grid.addLayout(ftp_port_box, 0, 3)
 
@@ -234,6 +250,21 @@ class LanSenderTab(QWidget):
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         target_layout.addLayout(grid)
+
+        # Discovered Consoles selector row (hidden until Scan LAN finds 1+ consoles)
+        self.discovered_row_widget = QWidget()
+        self.discovered_row_widget.setStyleSheet('background: transparent;')
+        disc_row = QHBoxLayout(self.discovered_row_widget)
+        disc_row.setContentsMargins(0, 2, 0, 0)
+        disc_row.setSpacing(8)
+        disc_lbl = QLabel('Discovered:')
+        disc_lbl.setStyleSheet('color: #6ee7b7; font-size: 12px; font-weight: 700;')
+        self.discovered_combo = QComboBox()
+        self.discovered_combo.currentIndexChanged.connect(self._on_discovered_console_selected)
+        disc_row.addWidget(disc_lbl)
+        disc_row.addWidget(self.discovered_combo, 1)
+        self.discovered_row_widget.setVisible(False)
+        target_layout.addWidget(self.discovered_row_widget)
         layout.addWidget(target_card)
 
         # Card 3: FTP Upload (/data/pkg/)
@@ -366,14 +397,26 @@ class LanSenderTab(QWidget):
         self.log_message.emit(f'[LAN] Auto-loaded newly built PKG: {pkg.name}')
         return True
 
-    def refresh_readiness(self):
+    def get_readiness_prompt(self) -> tuple[str, bool]:
+        if self._http_server is not None and self._http_server.is_running:
+            return ('HTTP Server Active', True)
+        if self.selected_pkg_path is None or not self.selected_pkg_path.is_file():
+            return ('Select PKG to Send', False)
+        if not self.console_ip_edit.text().strip():
+            return ('Enter or Scan Console IP', False)
+        return ('Ready to Send', True)
+
+    def refresh_readiness(self, *, emit_readiness=True):
         has_pkg = self.selected_pkg_path is not None and self.selected_pkg_path.is_file()
         has_ip = bool(self.console_ip_edit.text().strip())
         ftp_busy = self._ftp_worker is not None
         test_busy = self._ftp_test_worker is not None
         rpi_busy = self._rpi_worker is not None
+        scan_busy = self._scan_worker is not None
         http_running = self._http_server is not None and self._http_server.is_running
 
+        self.scan_lan_btn.setText('Cancel Scan' if scan_busy else 'Scan LAN')
+        self.scan_lan_btn.setEnabled(not ftp_busy)
         self.test_ftp_btn.setEnabled(has_ip and not ftp_busy and not test_busy)
         self.send_ftp_btn.setEnabled(has_pkg and has_ip and not ftp_busy and not test_busy)
         self.cancel_ftp_btn.setEnabled(ftp_busy)
@@ -383,6 +426,135 @@ class LanSenderTab(QWidget):
         self.copy_url_btn.setEnabled(bool(self.http_url_edit.text().strip()))
         self.push_rpi_btn.setEnabled(has_pkg and has_ip and not rpi_busy)
         self.http_port_spin.setEnabled(not http_running)
+        if emit_readiness:
+            self.readiness_changed.emit()
+
+    # --- On-Demand PS4 / PS5 LAN Scan ---
+
+    def _on_scan_lan_clicked(self):
+        if self._scan_worker is not None:
+            self.cancel_lan_scan()
+        else:
+            self.start_lan_scan()
+
+    def start_lan_scan(self):
+        """Run on-demand PS4/PS5 LAN discovery (Sony DDP UDP + TCP FTP/RPI probe) in a background thread."""
+        if self._scan_worker is not None or self._ftp_worker is not None:
+            return
+        self._scan_cancel_event = threading.Event()
+        cancel_ev = self._scan_cancel_event
+        scanner = self._lan_scanner
+        preferred_local_ip = self.lan_ip_edit.text().strip()
+        if is_cgnat_or_non_lan_ip(preferred_local_ip):
+            preferred_local_ip = ''
+
+        self.busy_changed.emit(True)
+        self.status_message.emit('Scanning local LAN for PS4 / PS5 consoles...')
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            if scanner is not None:
+                return scanner(
+                    local_ip=preferred_local_ip or None,
+                    cancel_event=cancel_ev,
+                    log_cb=log_cb,
+                    progress_cb=progress_cb,
+                )
+            return discover_consoles_on_lan(
+                local_ip=preferred_local_ip or None,
+                subnet_fallback=True,
+                cancel_event=cancel_ev,
+                log_cb=log_cb,
+                progress_cb=progress_cb,
+            )
+
+        self._scan_worker = WorkerThread(_task)
+        self._scan_worker.log_line.connect(self.log_message.emit)
+        self._scan_worker.progress.connect(self.progress_changed.emit)
+        self._scan_worker.succeeded.connect(self._on_scan_done)
+        self._scan_worker.failed.connect(self._on_scan_failed)
+        self._scan_worker.finished.connect(self._clear_scan_worker)
+        self.refresh_readiness(emit_readiness=False)
+        self._scan_worker.start()
+
+    def cancel_lan_scan(self):
+        if self._scan_cancel_event is not None:
+            self._scan_cancel_event.set()
+        if self._scan_worker is not None:
+            self._scan_worker.request_cancel()
+            self.scan_lan_btn.setEnabled(False)
+            self.status_message.emit('Canceling LAN scan...')
+
+    def apply_discovered_console(self, console):
+        """Fill Console IP, detected FTP port (if open), and matching Local LAN IP from a discovered console."""
+        if console is None:
+            return
+        self.console_ip_edit.setText(console.ip)
+        if console.preferred_ftp_port is not None:
+            self.ftp_port_spin.setValue(int(console.preferred_ftp_port))
+        self._lan_ip_user_overridden = False
+        detected_lan = detect_local_lan_ip(console.ip)
+        if detected_lan:
+            self.lan_ip_edit.setText(detected_lan)
+        self._update_http_url_preview()
+        self.settings_changed.emit()
+        self.refresh_readiness()
+
+    def _on_discovered_console_selected(self, index):
+        if index < 0:
+            return
+        console = self.discovered_combo.itemData(index)
+        if console is not None:
+            self.apply_discovered_console(console)
+
+    def _on_scan_done(self, consoles):
+        self.discovered_consoles = list(consoles or [])
+        self.discovered_combo.blockSignals(True)
+        self.discovered_combo.clear()
+        for console in self.discovered_consoles:
+            self.discovered_combo.addItem(format_discovered_console(console), console)
+        self.discovered_combo.blockSignals(False)
+
+        if not self.discovered_consoles:
+            self.discovered_row_widget.setVisible(False)
+            msg = (
+                'No PS4/PS5 consoles found on LAN. Ensure GoldHEN/etaHEN FTP or Remote Play is enabled '
+                'and RB4DX PKGDX is allowed through Windows Firewall on Private networks.'
+            )
+            self.log_message.emit(f'[LAN] {msg}')
+            self.status_message.emit('No consoles found — enable GoldHEN/etaHEN FTP or check Firewall.')
+            self.task_state_changed.emit('completed', 'Ready')
+            return
+
+        self.discovered_row_widget.setVisible(True)
+        summary = ', '.join(format_discovered_console(c) for c in self.discovered_consoles[:5])
+        self.log_message.emit(f'[LAN] Found {len(self.discovered_consoles)} console(s): {summary}')
+
+        active_consoles = [c for c in self.discovered_consoles if c.has_active_service]
+        if len(active_consoles) == 1:
+            idx = self.discovered_consoles.index(active_consoles[0])
+            self.discovered_combo.blockSignals(True)
+            self.discovered_combo.setCurrentIndex(idx)
+            self.discovered_combo.blockSignals(False)
+            self.apply_discovered_console(active_consoles[0])
+            self.status_message.emit(f'Selected {format_discovered_console(active_consoles[0])}')
+        else:
+            self.status_message.emit(f'Found {len(self.discovered_consoles)} console(s) — pick one from Discovered.')
+        self.task_state_changed.emit('completed', 'Ready')
+
+    def _on_scan_failed(self, err):
+        if 'cancel' in str(err).lower():
+            self.log_message.emit('[LAN] LAN scan canceled.')
+            self.status_message.emit('LAN scan canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
+            return
+        self.error_message.emit(f'[LAN] Scan failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
+
+    def _clear_scan_worker(self):
+        self._scan_worker = None
+        self._scan_cancel_event = None
+        self.busy_changed.emit(False)
+        self.refresh_readiness(emit_readiness=False)
 
     def _on_target_changed(self):
         self.refresh_readiness()
@@ -612,7 +784,7 @@ class LanSenderTab(QWidget):
     def _clear_ftp_worker(self):
         self._ftp_worker = None
         self.busy_changed.emit(False)
-        self.refresh_readiness()
+        self.refresh_readiness(emit_readiness=False)
 
     # --- HTTP Server & Remote Package Installer Actions ---
 
@@ -726,8 +898,13 @@ class LanSenderTab(QWidget):
         self.refresh_readiness()
 
     def shutdown_active_transfers(self):
-        """Cleanly stop any running HTTP server or FTP worker before app exit."""
+        """Cleanly stop any running HTTP server, LAN scan, or FTP worker before app exit."""
         self.stop_http_server()
+        if self._scan_cancel_event is not None:
+            self._scan_cancel_event.set()
+        if self._scan_worker is not None:
+            self._scan_worker.request_cancel()
+            self._scan_worker.wait(1500)
         if self._ftp_worker is not None:
             self._ftp_worker.request_cancel()
             self._ftp_worker.wait(2000)

@@ -295,6 +295,7 @@ class ByoToolsSetupCard(QFrame):
     """Compact 3-item first-run readiness checklist card (BYO packager, .NET 8 SDK, Native Toolchain)."""
     packager_imported = Signal(str)
     setup_completed = Signal()
+    readiness_changed = Signal()
     log_message = Signal(str)
     status_message = Signal(str)
     error_message = Signal(str)
@@ -422,6 +423,7 @@ class ByoToolsSetupCard(QFrame):
 
         visible = not status.all_ready
         self.setVisible(visible)
+        self.readiness_changed.emit()
         return visible
 
     def start_first_time_setup(self):

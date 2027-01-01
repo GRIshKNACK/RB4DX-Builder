@@ -18,7 +18,7 @@ from .lan_sender import find_newest_pkg_in_path
 from .preflight import (
     check_workspace_disk_space, confirm_disk_space_or_warn, estimate_dlc_merge_required_bytes,
 )
-from .widgets import DropZoneFrame, WorkerThread, show_error_dialog
+from .widgets import CollapsibleSection, DropZoneFrame, WorkerThread, show_error_dialog
 
 
 class DlcMergerTab(QWidget):
@@ -114,7 +114,7 @@ class DlcMergerTab(QWidget):
         self.drop_zone._layout.addWidget(self.table, 1)
         layout.addWidget(self.drop_zone, 1)
 
-        # Simple Output Bar
+        # Simple Output Bar (Pack Name + Merge action visible; technical Content ID / Split tucked in Advanced)
         out_card = QFrame()
         out_card.setObjectName('Card')
         out_layout = QVBoxLayout(out_card)
@@ -125,20 +125,28 @@ class DlcMergerTab(QWidget):
         cfg_row.setSpacing(8)
         cfg_row.addWidget(QLabel('Pack Name:'))
         self.title_edit = QLineEdit(self.settings.get('dlc_pack_title', 'RB4DX Merged DLC Pack'))
-        cfg_row.addWidget(self.title_edit, 2)
-        cfg_row.addWidget(QLabel('Content ID:'))
+        cfg_row.addWidget(self.title_edit, 1)
+        out_layout.addLayout(cfg_row)
+
+        self.advanced_section = CollapsibleSection('Advanced Packaging Options', collapsed=True)
+        adv_row = QHBoxLayout()
+        adv_row.setContentsMargins(0, 0, 0, 0)
+        adv_row.setSpacing(8)
+        adv_row.addWidget(QLabel('Content ID:'))
         initial_cid = resolve_initial_dlc_content_id(self.settings)
         self.cid_edit = QLineEdit(initial_cid)
         self.cid_edit.setToolTip('Auto-advances after each successful DLC merge; manual edits are preserved.')
-        cfg_row.addWidget(self.cid_edit, 2)
-        cfg_row.addWidget(QLabel('Split (GiB):'))
+        self.cid_edit.textChanged.connect(self._update_advanced_badge)
+        adv_row.addWidget(self.cid_edit, 2)
+        adv_row.addWidget(QLabel('Split (GiB):'))
         self.split_spin = QSpinBox()
         self.split_spin.setRange(0, 100)
         self.split_spin.setSpecialValueText('Off')
         self.split_spin.setValue(int(self.settings.get('dlc_max_split_gib', 20)))
         self.split_spin.valueChanged.connect(self._update_summary)
-        cfg_row.addWidget(self.split_spin)
-        out_layout.addLayout(cfg_row)
+        adv_row.addWidget(self.split_spin)
+        self.advanced_section.body_layout.addLayout(adv_row)
+        out_layout.addWidget(self.advanced_section)
 
         act_row = QHBoxLayout()
         act_row.setSpacing(10)
@@ -381,7 +389,18 @@ class DlcMergerTab(QWidget):
             self.items[row].keep = item.checkState() == Qt.Checked
             self._update_summary()
 
+    def _update_advanced_badge(self):
+        split_val = self.split_spin.value()
+        cid_tail = self.cid_edit.text().strip()[-4:]
+        if split_val != 20:
+            self.advanced_section.set_badge(f'Split {"Off" if split_val == 0 else f"{split_val} GiB"}')
+        elif cid_tail and cid_tail != '0001':
+            self.advanced_section.set_badge(f'ID …{cid_tail}')
+        else:
+            self.advanced_section.set_badge('')
+
     def _update_summary(self, *, emit_readiness=True):
+        self._update_advanced_badge()
         kept = [it for it in self.items if it.keep and not it.error and not is_rivals_expansion_cid(it.content_id)]
         excluded = sum(1 for it in self.items if it.is_entitlement and not it.keep)
         dupes = sum(1 for it in self.items if it.duplicate_songs)

@@ -207,9 +207,9 @@ class UpdaterTab(QWidget):
         self.warning_banner.setVisible(False)
         layout.addWidget(self.warning_banner)
 
-        # Section 4: Collapsed Advanced Drawer (closed by default)
+        # Section 4: Collapsed Advanced Build Options Drawer (closed by default)
         self.advanced_section = CollapsibleSection(
-            'Advanced', expanded=bool(self.settings.get('advanced_open', False))
+            'Advanced Build Options', collapsed=not bool(self.settings.get('advanced_open', False))
         )
         adv = self.advanced_section.body_layout
 
@@ -242,6 +242,7 @@ class UpdaterTab(QWidget):
         adv_row3.setSpacing(14)
         self.keep_staging_cb = QCheckBox('Keep extracted game staging cache (~11 GB) for fast asset-only repacks')
         self.keep_staging_cb.setChecked(bool(self.settings.get('keep_staging_cache', False)))
+        self.keep_staging_cb.toggled.connect(self._update_advanced_badge)
         adv_row3.addWidget(self.keep_staging_cb)
         adv_row3.addStretch()
         adv.addLayout(adv_row3)
@@ -250,10 +251,13 @@ class UpdaterTab(QWidget):
         adv_row4.setSpacing(14)
         self.standalone_app_cb = QCheckBox('Standalone App (--standalone-app)')
         self.standalone_app_cb.setChecked(bool(self.settings.get('standalone_app', True)))
+        self.standalone_app_cb.toggled.connect(self._update_advanced_badge)
         self.allow_sfo_mismatch_cb = QCheckBox('Allow SFO Mismatch (--allow-sfo-mismatch)')
         self.allow_sfo_mismatch_cb.setChecked(bool(self.settings.get('allow_sfo_mismatch', False)))
+        self.allow_sfo_mismatch_cb.toggled.connect(self._update_advanced_badge)
         self.keep_redundant_files_cb = QCheckBox('Keep Redundant Files (--keep-redundant-files)')
         self.keep_redundant_files_cb.setChecked(bool(self.settings.get('keep_redundant_files', False)))
+        self.keep_redundant_files_cb.toggled.connect(self._update_advanced_badge)
         adv_row4.addWidget(self.standalone_app_cb)
         adv_row4.addWidget(self.allow_sfo_mismatch_cb)
         adv_row4.addWidget(self.keep_redundant_files_cb)
@@ -380,7 +384,17 @@ class UpdaterTab(QWidget):
                 self.status_message.emit('Separate Base/Update PKG detected — use Tab 2 (Game Merger) to merge first.')
         self._refresh_state()
 
+    def _update_advanced_badge(self):
+        non_default = (
+            (not self.standalone_app_cb.isChecked())
+            or self.allow_sfo_mismatch_cb.isChecked()
+            or self.keep_redundant_files_cb.isChecked()
+            or self.keep_staging_cb.isChecked()
+        )
+        self.advanced_section.set_badge('Custom' if non_default else '')
+
     def _refresh_state(self, *, emit_readiness=True):
+        self._update_advanced_badge()
         # Evaluate compatibility for single standalone RB4DX workflow
         if self.pkg_info is None:
             self.compat_badge.set_state('idle', 'Awaiting PKG', 'Drop a merged RB4 v02.21 PKG.')

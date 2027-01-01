@@ -1584,10 +1584,10 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parents[1]
 
-        # 1. Version bump check (0.4.3)
-        self.assertEqual(GUI_VERSION, '0.4.3')
+        # 1. Version bump check (0.5.0)
+        self.assertEqual(GUI_VERSION, '0.5.0')
         iss_text = (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8')
-        self.assertIn('#define AppVersion "0.4.3"', iss_text)
+        self.assertIn('#define AppVersion "0.5.0"', iss_text)
 
         # 2. Username / home-path scrubbing + build-report summary + 100-line tail in Copy Diagnostics
         dirty = (
@@ -1916,15 +1916,15 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parents[1]
 
-        # 1. Version 0.4.3 consistency across GUI, version_info, Inno Setup, and workflow
-        self.assertEqual(GUI_VERSION, '0.4.3')
-        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_043', repo_root / 'packaging/version_info.py')
+        # 1. Version 0.5.0 consistency across GUI, version_info, Inno Setup, and workflow
+        self.assertEqual(GUI_VERSION, '0.5.0')
+        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_050', repo_root / 'packaging/version_info.py')
         vi_helper = importlib.util.module_from_spec(vi_spec)
         vi_spec.loader.exec_module(vi_helper)
         with os.environ.get('APP_VERSION') and patch.dict(os.environ, {'APP_VERSION': ''}) or patch.dict(os.environ, {}, clear=False):
-            self.assertEqual(vi_helper.read_app_version(repo_root), '0.4.3')
-        self.assertIn('#define AppVersion "0.4.3"', (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8'))
-        self.assertIn("$appVersion = '0.4.3'", (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8'))
+            self.assertEqual(vi_helper.read_app_version(repo_root), '0.5.0')
+        self.assertIn('#define AppVersion "0.5.0"', (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8'))
+        self.assertIn("$appVersion = '0.5.0'", (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8'))
 
         # 2. Content ID auto-increment helper (default, custom prefix, rollover, no-digits)
         cid_0001 = 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'
@@ -2592,6 +2592,44 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             self.assertEqual(short_box.detailedText(), '')
         finally:
             short_box.close()
+            app.processEvents()
+
+    def test_advanced_collapsible_sections_default_collapsed_across_all_tabs_v050(self):
+        import os
+        from rb4builder.gui.main_window import MainWindow
+
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+
+        win = MainWindow(
+            settings_path=self.tmp / 'v050-collapsed-settings.json',
+            app_root=self.tmp,
+            dotnet_detector=lambda: '8.0.404',
+        )
+        try:
+            # All 4 build/transfer tabs have Advanced sections collapsed by default
+            self.assertTrue(win.updater_tab.advanced_section.is_collapsed())
+            self.assertTrue(win.merger_tab.advanced_section.is_collapsed())
+            self.assertTrue(win.dlc_tab.advanced_section.is_collapsed())
+            self.assertTrue(win.lan_tab.advanced_section.is_collapsed())
+
+            # Game Merger preserves default Standalone App = checked while collapsed
+            self.assertTrue(win.merger_tab.standalone_app_cb.isChecked())
+            self.assertEqual(win.merger_tab.advanced_section.badge_label.text(), '')
+
+            # Enabling a non-default advanced flag surfaces a compact badge even while collapsed
+            win.merger_tab.allow_sfo_mismatch_cb.setChecked(True)
+            self.assertEqual(win.merger_tab.advanced_section.badge_label.text(), 'Custom')
+            self.assertTrue(win.merger_tab.advanced_section.is_collapsed())
+
+            # Toggling expands and collapses cleanly
+            win.merger_tab.advanced_section.toggle()
+            self.assertTrue(win.merger_tab.advanced_section.is_expanded())
+            win.merger_tab.advanced_section.toggle()
+            self.assertTrue(win.merger_tab.advanced_section.is_collapsed())
+        finally:
+            win.close()
             app.processEvents()
 
 

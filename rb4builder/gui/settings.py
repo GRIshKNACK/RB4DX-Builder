@@ -62,6 +62,8 @@ DEFAULTS = {
     'lan_ftp_dir': '/data/pkg/',
     'lan_http_port': 8088,
     'lan_rpi_port': 12800,
+    'lan_transfer_mode': 'direct',
+    'lan_console_target': 'auto',
     'lan_auto_load_latest_build': True,
     'dlc_content_id': 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001',
     'dlc_last_built_content_id': '',

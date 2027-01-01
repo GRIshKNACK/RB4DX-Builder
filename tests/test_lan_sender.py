@@ -19,11 +19,14 @@ import zipfile
 from rb4builder import common, setup
 from rb4builder.gui import GUI_VERSION
 from rb4builder.gui.lan_sender import (
-    DiscoveredConsole, SingleFilePkgServer, TransferCancelledError,
-    build_ddp_search_packet, build_rpi_install_payload, detect_local_lan_ip,
-    discover_consoles_on_lan, find_latest_dist_pkg, format_discovered_console,
-    normalize_remote_dir, parse_byte_range, parse_ddp_response,
-    push_to_remote_package_installer, test_ftp_connection, upload_pkg_via_ftp,
+    DiscoveredConsole, NEXHEN_FTP_DIR, RpiPushResult, SingleFilePkgServer,
+    TransferCancelledError, build_ddp_search_packet, build_ps5_dpi_payload,
+    build_rpi_install_payload, detect_local_lan_ip, discover_consoles_on_lan,
+    find_latest_dist_pkg, format_discovered_console, intervals_byte_total,
+    merge_byte_intervals, normalize_remote_dir, parse_byte_range,
+    parse_ddp_response, push_to_nexhen_ps5_dpi,
+    push_to_remote_package_installer, query_rpi_task_progress,
+    resolve_direct_install_target, test_ftp_connection, upload_pkg_via_ftp,
 )
 from rb4builder.gui.settings import load_settings, resolve_settings_path, save_settings
 
@@ -132,15 +135,15 @@ class PortableModeIsolationTests(unittest.TestCase):
         self.assertIn("'rb4builder.gui.lan_sender'", spec_text)
         self.assertIn("'rb4builder.gui.tab_lan'", spec_text)
 
-        # Version 0.4.3 consistency everywhere
-        self.assertEqual(GUI_VERSION, '0.4.3')
-        self.assertIn('#define AppVersion "0.4.3"', iss_text)
-        self.assertIn("$appVersion = '0.4.3'", workflow_text)
+        # Version 0.5.0 consistency everywhere
+        self.assertEqual(GUI_VERSION, '0.5.0')
+        self.assertIn('#define AppVersion "0.5.0"', iss_text)
+        self.assertIn("$appVersion = '0.5.0'", workflow_text)
         vi_spec = importlib.util.spec_from_file_location('packaging_version_info_check', REPO_ROOT / 'packaging/version_info.py')
         vi_mod = importlib.util.module_from_spec(vi_spec)
         vi_spec.loader.exec_module(vi_mod)
         with patch.dict(os.environ, {'APP_VERSION': ''}):
-            self.assertEqual(vi_mod.read_app_version(REPO_ROOT), '0.4.3')
+            self.assertEqual(vi_mod.read_app_version(REPO_ROOT), '0.5.0')
 
 
 class LanHttpServerAndRpiTests(unittest.TestCase):
@@ -791,6 +794,243 @@ class LanFtpAndGuiTests(unittest.TestCase):
             self.assertEqual(win.log_drawer.progress_bar.text(), 'HTTP Server Active')
             lan.stop_http_server()
             self.assertEqual(win.log_drawer.progress_bar.text(), 'Ready to Send')
+        finally:
+            win.close()
+            app.processEvents()
+
+    def test_merged_range_progress_ps5_dpi_safety_guard_and_live_direct_install_v050(self):
+        # 1. Pure interval merging & deduplication never exceeds 100%
+        self.assertEqual(merge_byte_intervals([(0, 99), (50, 149), (150, 199)]), [(0, 199)])
+        self.assertEqual(intervals_byte_total([(0, 99), (0, 99), (50, 149)]), 150)
+
+        payload = bytes((i * 19) & 0xFF for i in range(4096))
+        pkg_file = self.tmp / 'RB4DX_Merged_v0221.pkg'
+        pkg_file.write_bytes(payload)
+
+        server = SingleFilePkgServer(pkg_file, port=0, bind_host='127.0.0.1', chunk_size=1024)
+        port = server.start()
+        try:
+            quoted_path = urllib.parse.urlsplit(server.pkg_url('127.0.0.1')).path
+
+            def _get_range(rng):
+                conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+                try:
+                    conn.request('GET', quoted_path, headers={'Range': rng})
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    return resp.status, data
+                finally:
+                    conn.close()
+
+            # Serve overlapping / repeated ranges covering first half (0..2047)
+            self.assertEqual(_get_range('bytes=0-1023')[0], 206)
+            self.assertEqual(_get_range('bytes=0-1023')[0], 206)      # duplicate retry
+            self.assertEqual(_get_range('bytes=512-2047')[0], 206)    # overlapping range
+            mid = server.get_transfer_stats()
+            self.assertEqual(mid.unique_bytes_served, 2048)
+            self.assertGreater(mid.raw_bytes_served, 2048)
+            self.assertEqual(mid.percent, 50)
+            self.assertFalse(mid.is_complete)
+
+            # Serve remaining bytes + an extra overlap -> unique stays capped at 4096 (100%)
+            self.assertEqual(_get_range('bytes=1536-4095')[0], 206)
+            self.assertEqual(_get_range('bytes=3000-4095')[0], 206)
+            done = server.get_transfer_stats()
+            self.assertEqual(done.unique_bytes_served, 4096)
+            self.assertEqual(done.percent, 100)
+            self.assertTrue(done.is_complete)
+
+            # reset_transfer_stats clears cleanly
+            server.reset_transfer_stats()
+            cleared = server.get_transfer_stats()
+            self.assertEqual(cleared.unique_bytes_served, 0)
+            self.assertEqual(cleared.percent, 0)
+            self.assertFalse(cleared.is_complete)
+        finally:
+            server.stop()
+
+        # 2. PS5 nexHEN / etaHEN TCP :9090 payload & response parsing
+        pkg_url = 'http://192.168.6.15:8088/RB4DX_Merged_v0221.pkg'
+        raw_payload = build_ps5_dpi_payload(pkg_url)
+        self.assertTrue(raw_payload.endswith(b'\n'))
+        self.assertEqual(json.loads(raw_payload.decode('utf-8')), {'url': pkg_url})
+
+        sent_chunks = []
+
+        class _FakeTcpSock:
+            def __init__(self, reply_bytes):
+                self._reply = reply_bytes
+                self._read = False
+            def settimeout(self, _t):
+                pass
+            def sendall(self, data):
+                sent_chunks.append(data)
+            def recv(self, _n):
+                if self._read:
+                    return b''
+                self._read = True
+                return self._reply
+            def close(self):
+                pass
+
+        dpi_ok = push_to_nexhen_ps5_dpi(
+            '192.168.6.22', pkg_url, port=9090,
+            sock_factory=lambda addr, t: _FakeTcpSock(b'{"res": 0}\n'),
+        )
+        self.assertTrue(dpi_ok.ok)
+        self.assertEqual(dpi_ok.endpoint, 'tcp://192.168.6.22:9090')
+        self.assertEqual(sent_chunks[-1], raw_payload)
+
+        dpi_fail = push_to_nexhen_ps5_dpi(
+            '192.168.6.22', pkg_url, port=9090,
+            sock_factory=lambda addr, t: _FakeTcpSock(b'{"res": -1, "error": "invalid url"}\n'),
+        )
+        self.assertFalse(dpi_fail.ok)
+        self.assertIn('invalid url', dpi_fail.message)
+
+        # 3. PS4 RPI /api/get_task_progress best-effort parser (and silent None on error)
+        class _FakeHttpResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        prog = query_rpi_task_progress(
+            '192.168.6.45', '7', port=12800,
+            opener=lambda _r: _FakeHttpResp(json.dumps({
+                'status': 'installing', 'length': 1000, 'transferred': 600, 'rest_sec': 12,
+            }).encode('utf-8')),
+        )
+        self.assertIsNotNone(prog)
+        self.assertEqual(prog.percent, 60)
+        self.assertFalse(prog.is_complete)
+        self.assertIsNone(query_rpi_task_progress(
+            '192.168.6.45', '7', opener=lambda _r: (_ for _ in ()).throw(urllib.error.URLError('unsupported')),
+        ))
+
+        # 4. Safety guard: discovery NEVER probes TCP :9090 on PS4 or unknown hosts; Auto targets PS4 :12800 safely
+        probe_calls = []
+
+        def tracking_prober(ip, cancel_event=None, check_ps5_dpi=False):
+            probe_calls.append((ip, check_ps5_dpi))
+            if ip == '192.168.6.22':
+                return ([2121], False, '220 ftpsrv', True)
+            if ip == '192.168.6.45':
+                return ([2121], True, '220 GoldHEN', False)
+            return ([], False, '', False)
+
+        discovered = discover_consoles_on_lan(
+            local_ip='192.168.6.10',
+            subnet_fallback=False,
+            ddp_scanner=lambda _ip, cancel_event=None: [
+                DiscoveredConsole(ip='192.168.6.45', console_type='PS4', host_name='PS4-Pro', power_state='Awake', source='ddp'),
+                DiscoveredConsole(ip='192.168.6.22', console_type='PS5', host_name='PS5-410', power_state='Awake', source='ddp'),
+            ],
+            tcp_prober=tracking_prober,
+        )
+        by_ip = {c.ip: c for c in discovered}
+        self.assertIn(('192.168.6.45', False), probe_calls)
+        self.assertIn(('192.168.6.22', True), probe_calls)
+        self.assertFalse(by_ip['192.168.6.45'].ps5_dpi_available)
+        self.assertTrue(by_ip['192.168.6.22'].ps5_dpi_available)
+        self.assertEqual(resolve_direct_install_target('auto', by_ip['192.168.6.45']), 'ps4_rpi')
+        self.assertEqual(resolve_direct_install_target('auto', by_ip['192.168.6.22']), 'ps5_dpi')
+        self.assertEqual(resolve_direct_install_target('auto', None), 'ps4_rpi')
+
+        # 5. One-click Install on Console auto-starts HTTP server, updates inline & footer progress, and no duplicate size
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from rb4builder.gui.main_window import MainWindow
+        from tests.test_gui import _write_fake_pkg
+
+        app = QApplication.instance() or QApplication([])
+        real_fake_pkg = _write_fake_pkg(
+            self.tmp / 'UP8802-CUSA02084_00-ROCKBAND4PS40000-A0100-V0221.pkg',
+            'UP8802-CUSA02084_00-ROCKBAND4PS40000',
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '02.21'},
+            extra_bytes=4096,
+        )
+        settings_path = self.tmp / 'v050-lan-settings.json'
+        win = MainWindow(
+            settings_path=settings_path,
+            app_root=self.tmp,
+            dotnet_detector=lambda: '8.0.404',
+        )
+        try:
+            lan = win.lan_tab
+            win.tabs.setCurrentWidget(lan)
+            self.assertTrue(lan.advanced_section.is_collapsed())
+
+            # No duplicate MiB / GiB in PKG summary line
+            lan.set_selected_pkg(real_fake_pkg)
+            meta_txt = lan.pkg_meta_label.text()
+            self.assertEqual(meta_txt.count('MiB') + meta_txt.count('GiB'), 1, f'Duplicate size in: {meta_txt}')
+
+            # FTP folder preset button switches cleanly to /data/nexHEN/pkgs/
+            lan.dir_nexhen_btn.click()
+            self.assertEqual(lan.ftp_dir_edit.text(), NEXHEN_FTP_DIR)
+
+            # One-click Install on Console with PS5 target auto-starts HTTP server and pushes to TCP :9090
+            dpi_calls = []
+            lan._dpi_pusher = lambda ip, url, port=9090: (
+                dpi_calls.append((ip, url, port))
+                or RpiPushResult(ok=True, status_code=200, endpoint=f'tcp://{ip}:{port}', message='Accepted by PS5 DPI')
+            )
+            lan.console_ip_edit.setText('192.168.6.22')
+            lan.console_target_combo.setCurrentIndex(lan.console_target_combo.findData('ps5_dpi'))
+            lan.http_port_spin.setValue(18092)
+            lan.start_direct_install(bind_host='127.0.0.1')
+
+            deadline = time.monotonic() + 5.0
+            while lan._rpi_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+
+            self.assertIsNotNone(lan._http_server)
+            self.assertTrue(lan._http_server.is_running)
+            self.assertEqual(len(dpi_calls), 1)
+            self.assertEqual(dpi_calls[0][2], 9090)
+
+            # Pull 50% then 100% over loopback HTTP -> inline & footer telemetry update cleanly to Transfer Complete
+            srv_port = lan._http_server.actual_port
+            srv_path = lan._http_server.url_path
+            total_sz = real_fake_pkg.stat().st_size
+            half = total_sz // 2
+
+            conn = http.client.HTTPConnection('127.0.0.1', srv_port, timeout=5)
+            try:
+                conn.request('GET', srv_path, headers={'Range': f'bytes=0-{half - 1}'})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 206)
+            finally:
+                conn.close()
+            lan._poll_http_stats()
+            self.assertGreaterEqual(lan.inline_progress_bar.value(), 45)
+            self.assertLess(lan.inline_progress_bar.value(), 100)
+            self.assertIn('MB/s', lan.inline_telemetry_label.text())
+            self.assertIn('%', win.log_drawer.progress_bar.text())
+
+            conn = http.client.HTTPConnection('127.0.0.1', srv_port, timeout=5)
+            try:
+                conn.request('GET', srv_path, headers={'Range': f'bytes={half}-{total_sz - 1}'})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 206)
+            finally:
+                conn.close()
+            lan._poll_http_stats()
+            self.assertEqual(lan.inline_progress_bar.value(), 100)
+            self.assertEqual(lan.inline_progress_bar.text(), 'Transfer Complete')
+            self.assertEqual(win.log_drawer.progress_bar.text(), 'Transfer Complete')
+            self.assertIn('Transfer Complete', lan.inline_telemetry_label.text())
+
+            # Persist settings & confirm lan_transfer_mode / lan_console_target saved
+            win.persist_settings()
+            saved = load_settings(settings_path)
+            self.assertEqual(saved['lan_transfer_mode'], 'direct')
+            self.assertEqual(saved['lan_console_target'], 'ps5_dpi')
         finally:
             win.close()
             app.processEvents()

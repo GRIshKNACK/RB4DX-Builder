@@ -20,8 +20,10 @@ from ..common import ROOT
 DEFAULT_FTP_PORT = 2121
 PS5_ETAHEN_FTP_PORT = 1337
 DEFAULT_FTP_DIR = '/data/pkg/'
+NEXHEN_FTP_DIR = '/data/nexHEN/pkgs/'
 DEFAULT_HTTP_PORT = 8088
 DEFAULT_RPI_PORT = 12800
+DEFAULT_PS5_DPI_PORT = 9090
 DDP_PS4_PORT = 987
 DDP_PS5_PORT = 9302
 DDP_PS4_PROTOCOL_VERSION = '00020020'
@@ -29,6 +31,7 @@ DDP_PS5_PROTOCOL_VERSION = '00030010'
 DEFAULT_FTP_CHUNK_SIZE = 512 * 1024  # 512 KiB
 DEFAULT_HTTP_CHUNK_SIZE = 512 * 1024  # 512 KiB
 MIB = 1024 ** 2
+GIB = 1024 ** 3
 
 
 class TransferCancelledError(RuntimeError):
@@ -77,6 +80,23 @@ class HttpServerStats:
 
 
 @dataclass
+class HttpTransferStats:
+    running: bool
+    port: int
+    unique_bytes_served: int
+    raw_bytes_served: int
+    total_bytes: int
+    percent: int
+    speed_mb_s: float
+    eta_seconds: float | None
+    elapsed_seconds: float
+    request_count: int
+    active_requests: int
+    is_complete: bool
+    last_client: str = ''
+
+
+@dataclass
 class RpiPushResult:
     ok: bool
     status_code: int
@@ -87,6 +107,18 @@ class RpiPushResult:
 
 
 @dataclass
+class RpiTaskProgress:
+    ok: bool
+    task_id: str
+    length: int
+    transferred: int
+    percent: int
+    rest_sec: float | None = None
+    status_text: str = ''
+    is_complete: bool = False
+
+
+@dataclass
 class DiscoveredConsole:
     ip: str
     console_type: str = 'Console'  # 'PS5', 'PS4', or 'Console'
@@ -94,6 +126,7 @@ class DiscoveredConsole:
     power_state: str = ''          # 'Awake', 'Standby', or ''
     ftp_ports: list[int] = field(default_factory=list)
     rpi_available: bool = False
+    ps5_dpi_available: bool = False
     ftp_banner: str = ''
     source: str = ''               # 'ddp', 'tcp', or 'ddp+tcp'
 
@@ -107,7 +140,7 @@ class DiscoveredConsole:
 
     @property
     def has_active_service(self) -> bool:
-        return bool(self.ftp_ports or self.rpi_available)
+        return bool(self.ftp_ports or self.rpi_available or self.ps5_dpi_available)
 
 
 def format_discovered_console(console: DiscoveredConsole) -> str:
@@ -116,6 +149,8 @@ def format_discovered_console(console: DiscoveredConsole) -> str:
     services = [f'FTP :{p}' for p in console.ftp_ports]
     if console.rpi_available:
         services.append(f'RPI :{DEFAULT_RPI_PORT}')
+    if console.ps5_dpi_available and console.console_type == 'PS5':
+        services.append(f'DPI :{DEFAULT_PS5_DPI_PORT}')
     if len(services) == 1:
         status = f'{services[0]} ready'
     elif len(services) > 1:
@@ -125,6 +160,47 @@ def format_discovered_console(console: DiscoveredConsole) -> str:
     else:
         status = 'FTP not running'
     return f'{name} · {console.ip} ({status})'
+
+
+def merge_byte_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent inclusive [start, end] byte intervals."""
+    valid = sorted((int(a), int(b)) for a, b in intervals if int(b) >= int(a))
+    if not valid:
+        return []
+    merged = [valid[0]]
+    for start, end in valid[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + 1:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def intervals_byte_total(intervals: list[tuple[int, int]]) -> int:
+    """Return total unique byte count covered by merged inclusive [start, end] intervals."""
+    return sum((end - start + 1) for start, end in merge_byte_intervals(intervals))
+
+
+def resolve_direct_install_target(
+    console_target: str = 'auto',
+    discovered_console: DiscoveredConsole | None = None,
+) -> str:
+    """Resolve effective direct install protocol ('ps4_rpi' HTTP :12800 vs 'ps5_dpi' TCP :9090).
+
+    Safety guard: In 'auto' mode, NEVER target TCP :9090 unless discovered_console is confirmed PS5
+    (port 9090 is BIN Loader on PS4).
+    """
+    choice = str(console_target or 'auto').strip().lower()
+    if choice in ('ps4_rpi', 'ps4'):
+        return 'ps4_rpi'
+    if choice in ('ps5_dpi', 'ps5'):
+        return 'ps5_dpi'
+    if discovered_console is not None and discovered_console.console_type == 'PS5':
+        if discovered_console.ps5_dpi_available or not discovered_console.rpi_available:
+            return 'ps5_dpi'
+    return 'ps4_rpi'
 
 
 def format_eta(seconds: float | None) -> str:
@@ -631,14 +707,35 @@ class SingleFilePkgServer:
         self._stats_cb = stats_cb
 
         self.url_path = '/' + urllib.parse.quote(self.pkg_path.name, safe='')
+        self._total_bytes = int(self.pkg_path.stat().st_size)
         self._lock = threading.Lock()
         self._stopping = threading.Event()
         self._httpd = None
         self._thread = None
         self._requests = 0
         self._bytes_served = 0
+        self._served_intervals: list[tuple[int, int]] = []
+        self._unique_bytes_served = 0
+        self._speed_samples: list[tuple[float, int]] = []
+        self._transfer_started: float | None = None
         self._active_downloads = 0
         self._last_client = ''
+
+    def reset_transfer_stats(self):
+        """Reset merged byte-range progress, throughput, and request telemetry for a fresh install."""
+        with self._lock:
+            try:
+                self._total_bytes = int(self.pkg_path.stat().st_size)
+            except OSError:
+                pass
+            self._requests = 0
+            self._bytes_served = 0
+            self._served_intervals = []
+            self._unique_bytes_served = 0
+            self._speed_samples = []
+            self._transfer_started = None
+            self._last_client = ''
+        self._notify_stats()
 
     @property
     def is_running(self) -> bool:
@@ -682,6 +779,59 @@ class SingleFilePkgServer:
                 last_client=self._last_client,
             )
 
+    def get_transfer_stats(self) -> HttpTransferStats:
+        """Return deduplicated byte-range progress, rolling MB/s throughput, and ETA telemetry."""
+        now = time.monotonic()
+        with self._lock:
+            total = max(0, int(self._total_bytes))
+            unique = min(total, int(self._unique_bytes_served)) if total > 0 else 0
+            raw = int(self._bytes_served)
+            req_count = int(self._requests)
+            active = int(self._active_downloads)
+            started = self._transfer_started
+            last_client = self._last_client
+
+            # Rolling 3-second throughput window for responsive live MB/s
+            cutoff = now - 3.0
+            recent = [(ts, n) for ts, n in self._speed_samples if ts >= cutoff]
+            self._speed_samples = recent
+
+            elapsed = max(0.0, now - started) if started is not None else 0.0
+            speed_bytes_s = 0.0
+            if recent:
+                window_bytes = sum(n for _, n in recent)
+                span = max(0.25, now - recent[0][0]) if len(recent) > 1 else max(0.25, min(elapsed, 1.0))
+                speed_bytes_s = window_bytes / span
+            elif started is not None and elapsed > 0.05 and raw > 0 and active > 0:
+                speed_bytes_s = raw / elapsed
+
+            speed_mb_s = speed_bytes_s / MIB
+            pct = 100 if (total > 0 and unique >= total) else (int((unique * 100) // total) if total > 0 else 0)
+            is_complete = bool(total > 0 and unique >= total)
+            remaining = max(0, total - unique)
+            if is_complete:
+                eta = 0.0
+            elif speed_bytes_s > 1024.0:
+                eta = remaining / speed_bytes_s
+            else:
+                eta = None
+
+            return HttpTransferStats(
+                running=self.is_running,
+                port=self.actual_port,
+                unique_bytes_served=unique,
+                raw_bytes_served=raw,
+                total_bytes=total,
+                percent=max(0, min(100, pct)),
+                speed_mb_s=speed_mb_s,
+                eta_seconds=eta,
+                elapsed_seconds=elapsed,
+                request_count=req_count,
+                active_requests=active,
+                is_complete=is_complete,
+                last_client=last_client,
+            )
+
     def _record_request(self, client_ip: str):
         with self._lock:
             self._requests += 1
@@ -693,9 +843,23 @@ class SingleFilePkgServer:
             self._active_downloads = max(0, self._active_downloads + delta)
         self._notify_stats()
 
-    def _add_bytes(self, count: int):
+    def _record_served_range(self, start_offset: int, end_offset: int):
+        if end_offset < start_offset:
+            return
+        count = end_offset - start_offset + 1
+        now = time.monotonic()
         with self._lock:
+            if self._transfer_started is None:
+                self._transfer_started = now
             self._bytes_served += count
+            self._served_intervals.append((start_offset, end_offset))
+            self._served_intervals = merge_byte_intervals(self._served_intervals)
+            unique = intervals_byte_total(self._served_intervals)
+            self._unique_bytes_served = min(self._total_bytes, unique) if self._total_bytes > 0 else unique
+            self._speed_samples.append((now, count))
+            if len(self._speed_samples) > 256:
+                cutoff = now - 3.5
+                self._speed_samples = [(ts, n) for ts, n in self._speed_samples if ts >= cutoff]
         self._notify_stats()
 
     def _notify_stats(self):
@@ -784,6 +948,7 @@ class SingleFilePkgServer:
 
                 owner._add_active(1)
                 remaining = content_length
+                pos = start
                 try:
                     with owner.pkg_path.open('rb') as fh:
                         fh.seek(start)
@@ -792,8 +957,10 @@ class SingleFilePkgServer:
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
-                            remaining -= len(chunk)
-                            owner._add_bytes(len(chunk))
+                            chunk_len = len(chunk)
+                            owner._record_served_range(pos, pos + chunk_len - 1)
+                            pos += chunk_len
+                            remaining -= chunk_len
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
                 finally:
@@ -945,6 +1112,175 @@ def push_to_remote_package_installer(
     )
 
 
+def build_ps5_dpi_payload(pkg_url: str) -> bytes:
+    """Build newline-terminated UTF-8 JSON payload expected by PS5 nexHEN / etaHEN DPI on TCP :9090."""
+    url = str(pkg_url or '').strip()
+    if not url:
+        raise ValueError('Package HTTP URL cannot be empty.')
+    return (json.dumps({'url': url}) + '\n').encode('utf-8')
+
+
+def push_to_nexhen_ps5_dpi(
+    console_ip: str,
+    pkg_url: str,
+    *,
+    port: int = DEFAULT_PS5_DPI_PORT,
+    timeout: float = 10.0,
+    sock_factory=None,
+) -> RpiPushResult:
+    """Push a direct PKG HTTP URL to PS5 nexHEN / etaHEN Direct Package Installer over raw TCP :9090."""
+    host = str(console_ip or '').strip()
+    if not host:
+        raise ValueError('Enter a PS5 Console IP address before pushing to nexHEN / etaHEN DPI.')
+    payload = build_ps5_dpi_payload(pkg_url)
+    endpoint = f'tcp://{host}:{int(port)}'
+    connect_fn = sock_factory or (lambda addr, t: socket.create_connection(addr, timeout=t))
+
+    sock = None
+    raw_chunks = []
+    try:
+        sock = connect_fn((host, int(port)), timeout)
+        sock.settimeout(timeout)
+        sock.sendall(payload)
+        try:
+            sock.settimeout(min(3.0, timeout))
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                raw_chunks.append(data)
+                if b'\n' in data or b'}' in data:
+                    break
+        except TimeoutError:
+            pass
+        except OSError:
+            pass
+    except (TimeoutError, OSError) as exc:
+        return RpiPushResult(
+            ok=False,
+            status_code=0,
+            endpoint=endpoint,
+            message=(
+                f'Could not reach PS5 nexHEN / etaHEN DPI at {endpoint}: {exc}. '
+                'Ensure Direct Package Installer is enabled on your PS5 and both devices are on the same LAN.'
+            ),
+        )
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    raw_text = b''.join(raw_chunks).decode('utf-8', errors='replace').strip()
+    parsed = None
+    if raw_text:
+        try:
+            parsed = json.loads(raw_text)
+        except Exception:
+            parsed = None
+
+    accepted = False
+    if isinstance(parsed, dict):
+        res_val = parsed.get('res')
+        status_val = str(parsed.get('status', '')).strip().lower()
+        if res_val in (0, '0') or status_val in ('ok', 'success'):
+            accepted = True
+        elif parsed.get('error') or (res_val is not None and res_val not in (0, '0')):
+            err_detail = parsed.get('error') or f'res={res_val}'
+            return RpiPushResult(
+                ok=False,
+                status_code=500,
+                endpoint=endpoint,
+                raw_body=raw_text,
+                message=f'PS5 DPI rejected install request: {err_detail}',
+            )
+    elif raw_text:
+        low = raw_text.lower()
+        if low in ('0', 'ok', 'success') or '"res":0' in low.replace(' ', ''):
+            accepted = True
+        elif 'error' in low or 'fail' in low:
+            return RpiPushResult(
+                ok=False,
+                status_code=500,
+                endpoint=endpoint,
+                raw_body=raw_text,
+                message=f'PS5 DPI rejected install request: {raw_text}',
+            )
+        else:
+            accepted = True
+    else:
+        # Some DPI builds accept the payload and close quietly without echoing JSON
+        accepted = True
+
+    return RpiPushResult(
+        ok=accepted,
+        status_code=200 if accepted else 500,
+        endpoint=endpoint,
+        raw_body=raw_text,
+        message=(
+            f'Install request accepted by PS5 DPI ({host}:{int(port)}).'
+            if accepted else f'Unexpected PS5 DPI response: {raw_text}'
+        ),
+    )
+
+
+def query_rpi_task_progress(
+    console_ip: str,
+    task_id,
+    *,
+    port: int = DEFAULT_RPI_PORT,
+    timeout: float = 4.0,
+    opener=None,
+) -> RpiTaskProgress | None:
+    """Best-effort POST /api/get_task_progress for PS4 RPI/nexHEN installs; returns None if unsupported."""
+    host = str(console_ip or '').strip()
+    tid_str = str(task_id or '').strip()
+    if not host or not tid_str:
+        return None
+    tid_val = int(tid_str) if tid_str.isdigit() else tid_str
+    endpoint = f'http://{host}:{int(port)}/api/get_task_progress'
+    body = json.dumps({'task_id': tid_val}).encode('utf-8')
+    req = urllib.request.Request(
+        endpoint,
+        data=body,
+        headers={'Content-Type': 'application/json', 'User-Agent': 'RB4DX-PKGDX/0.5'},
+        method='POST',
+    )
+    open_fn = opener or (lambda r: urllib.request.urlopen(r, timeout=timeout))
+    try:
+        with open_fn(req) as resp:
+            raw = resp.read().decode('utf-8', errors='replace').strip()
+    except Exception:
+        return None
+    try:
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        return None
+    if not isinstance(data, dict) or str(data.get('status', '')).lower() == 'fail':
+        return None
+
+    length = int(data.get('length_total') or data.get('length') or 0)
+    transferred = int(data.get('transferred_total') or data.get('transferred') or 0)
+    pct = max(0, min(100, int((transferred * 100) // length))) if length > 0 else 0
+    rest_raw = data.get('rest_sec')
+    rest_sec = float(rest_raw) if isinstance(rest_raw, (int, float)) and rest_raw >= 0 else None
+    is_done = bool(
+        (length > 0 and transferred >= length)
+        or str(data.get('status', '')).lower() in ('completed', 'done', 'installed')
+    )
+    return RpiTaskProgress(
+        ok=True,
+        task_id=tid_str,
+        length=length,
+        transferred=transferred,
+        percent=100 if is_done else pct,
+        rest_sec=0.0 if is_done else rest_sec,
+        status_text=str(data.get('status', '') or ''),
+        is_complete=is_done,
+    )
+
+
 def build_ddp_search_packet(protocol_version: str) -> bytes:
     """Build a Sony PlayStation Device Discovery Protocol (DDP) UDP search packet."""
     return (
@@ -1070,17 +1406,24 @@ def probe_console_services(
     *,
     ftp_ports=(DEFAULT_FTP_PORT, PS5_ETAHEN_FTP_PORT),
     rpi_port: int = DEFAULT_RPI_PORT,
+    check_ps5_dpi: bool = False,
+    ps5_dpi_port: int = DEFAULT_PS5_DPI_PORT,
     timeout: float = 0.3,
     cancel_event=None,
-) -> tuple[list[int], bool, str]:
-    """Probe a host for PlayStation homebrew FTP (2121, 1337) and RPI (12800) TCP services."""
+) -> tuple[list[int], bool, str] | tuple[list[int], bool, str, bool]:
+    """Probe a host for PlayStation homebrew FTP (2121, 1337), RPI (12800), and optionally PS5 DPI (9090).
+
+    Safety guard: TCP :9090 is ONLY probed when check_ps5_dpi=True (confirmed PS5 host).
+    Never probes :9090 on PS4 or unknown hosts because port 9090 is BIN Loader on PS4.
+    """
     open_ftp = []
     rpi_open = False
+    dpi_open = False
     banner = ''
 
     for port in ftp_ports:
         if cancel_event is not None and cancel_event.is_set():
-            return open_ftp, rpi_open, banner
+            return (open_ftp, rpi_open, banner, dpi_open) if check_ps5_dpi else (open_ftp, rpi_open, banner)
         sock = None
         try:
             sock = socket.create_connection((ip, int(port)), timeout=timeout)
@@ -1121,6 +1464,22 @@ def probe_console_services(
                 except OSError:
                     pass
 
+    if check_ps5_dpi and (cancel_event is None or not cancel_event.is_set()):
+        sock = None
+        try:
+            sock = socket.create_connection((ip, int(ps5_dpi_port)), timeout=timeout)
+            dpi_open = True
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    if check_ps5_dpi:
+        return open_ftp, rpi_open, banner, dpi_open
     return open_ftp, rpi_open, banner
 
 
@@ -1187,23 +1546,39 @@ def discover_consoles_on_lan(
     if is_cancelled():
         raise TransferCancelledError('LAN scan canceled.')
 
-    # Stage 2a: Probe FTP/RPI ports on all DDP-discovered hosts
+    # Stage 2a: Probe FTP/RPI (and PS5 DPI :9090 ONLY on confirmed PS5 hosts) on DDP-discovered hosts
+    def _run_probe(ip: str, is_ps5: bool):
+        if tcp_prober is not None:
+            try:
+                res = tcp_prober(ip, cancel_event=cancel_event, check_ps5_dpi=is_ps5)
+            except TypeError:
+                res = tcp_prober(ip, cancel_event=cancel_event)
+        else:
+            res = probe_console_services(ip, cancel_event=cancel_event, check_ps5_dpi=is_ps5)
+        if len(res) == 4:
+            return res[0], bool(res[1]), str(res[2] or ''), bool(res[3]) and is_ps5
+        return res[0], bool(res[1]), str(res[2] or ''), False
+
     if by_ip:
         if progress_cb:
             progress_cb(2, 3, f'Probing FTP/RPI services on {len(by_ip)} discovered console(s)...')
         with ThreadPoolExecutor(max_workers=min(16, len(by_ip))) as pool:
-            futs = {pool.submit(tcp_fn, ip, cancel_event=cancel_event): ip for ip in by_ip}
+            futs = {
+                pool.submit(_run_probe, ip, by_ip[ip].console_type == 'PS5'): ip
+                for ip in by_ip
+            }
             for fut in as_completed(futs):
                 ip = futs[fut]
                 try:
-                    ftp_ports, rpi_open, banner = fut.result()
+                    ftp_ports, rpi_open, banner, dpi_open = fut.result()
                 except Exception:
                     continue
                 entry = by_ip[ip]
                 entry.ftp_ports = sorted(set(ftp_ports), key=lambda p: (0 if p == DEFAULT_FTP_PORT else 1, p))
                 entry.rpi_available = bool(rpi_open)
+                entry.ps5_dpi_available = bool(dpi_open) and entry.console_type == 'PS5'
                 entry.ftp_banner = banner or entry.ftp_banner
-                if entry.ftp_ports or entry.rpi_available:
+                if entry.has_active_service:
                     entry.source = 'ddp+tcp'
 
     if is_cancelled():
@@ -1223,13 +1598,13 @@ def discover_consoles_on_lan(
 
         workers = max(1, min(int(max_workers), len(sweep_ips) or 1))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {pool.submit(tcp_fn, ip, cancel_event=cancel_event): ip for ip in sweep_ips}
+            futs = {pool.submit(_run_probe, ip, False): ip for ip in sweep_ips}
             for fut in as_completed(futs):
                 if is_cancelled():
                     break
                 ip = futs[fut]
                 try:
-                    ftp_ports, rpi_open, banner = fut.result()
+                    ftp_ports, rpi_open, banner, _dpi = fut.result()
                 except Exception:
                     continue
                 if ftp_ports or rpi_open:
@@ -1241,6 +1616,7 @@ def discover_consoles_on_lan(
                         power_state='Awake',
                         ftp_ports=sorted_ftp,
                         rpi_available=bool(rpi_open),
+                        ps5_dpi_available=False,
                         ftp_banner=banner or '',
                         source='tcp',
                     )

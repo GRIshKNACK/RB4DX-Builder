@@ -18,7 +18,7 @@ from .preflight import (
 )
 from .rb4dx_nightly import download_nightly_rb4dx_to_inputs
 from .universal import run_builder_task
-from .widgets import CompatibilityBadge, DropZoneFrame, WorkerThread, show_error_dialog
+from .widgets import CollapsibleSection, CompatibilityBadge, DropZoneFrame, WorkerThread, show_error_dialog
 
 MISSING_RB4DX_ZIP_HINT = (
     'Click "Get Nightly" or "Browse ZIP" to add RB4DX-PS4.zip, '
@@ -197,7 +197,11 @@ class GameMergerTab(QWidget):
         dx_row.addWidget(self.get_nightly_btn)
         dx_row.addWidget(self.browse_dx_btn)
         dx_outer.addLayout(dx_row)
+        opt_layout.addWidget(self.dx_row_widget)
+        layout.addWidget(opt_card)
 
+        # Collapsed-by-default Advanced Build Options (preserves Standalone App = True default)
+        self.advanced_section = CollapsibleSection('Advanced Build Options', collapsed=True)
         flags_row = QHBoxLayout()
         flags_row.setContentsMargins(0, 0, 0, 0)
         flags_row.setSpacing(14)
@@ -206,16 +210,16 @@ class GameMergerTab(QWidget):
         self.standalone_app_cb.toggled.connect(self._refresh_state)
         self.allow_sfo_mismatch_cb = QCheckBox('Allow SFO Mismatch (--allow-sfo-mismatch)')
         self.allow_sfo_mismatch_cb.setChecked(bool(self.settings.get('allow_sfo_mismatch', False)))
+        self.allow_sfo_mismatch_cb.toggled.connect(self._update_advanced_badge)
         self.keep_redundant_files_cb = QCheckBox('Keep Redundant Files (--keep-redundant-files)')
         self.keep_redundant_files_cb.setChecked(bool(self.settings.get('keep_redundant_files', False)))
+        self.keep_redundant_files_cb.toggled.connect(self._update_advanced_badge)
         flags_row.addWidget(self.standalone_app_cb)
         flags_row.addWidget(self.allow_sfo_mismatch_cb)
         flags_row.addWidget(self.keep_redundant_files_cb)
         flags_row.addStretch()
-        dx_outer.addLayout(flags_row)
-
-        opt_layout.addWidget(self.dx_row_widget)
-        layout.addWidget(opt_card)
+        self.advanced_section.body_layout.addLayout(flags_row)
+        layout.addWidget(self.advanced_section)
 
         self.warning_banner = QLabel('')
         self.warning_banner.setStyleSheet(
@@ -443,7 +447,16 @@ class GameMergerTab(QWidget):
         self.busy_changed.emit(False)
         self._refresh_state()
 
+    def _update_advanced_badge(self):
+        non_default = (
+            (not self.standalone_app_cb.isChecked())
+            or self.allow_sfo_mismatch_cb.isChecked()
+            or self.keep_redundant_files_cb.isChecked()
+        )
+        self.advanced_section.set_badge('Custom' if non_default else '')
+
     def _refresh_state(self, *, emit_readiness=True):
+        self._update_advanced_badge()
         apply_dx = self.apply_rb4dx_cb.isChecked()
         self.dx_row_widget.setVisible(apply_dx)
         if apply_dx:

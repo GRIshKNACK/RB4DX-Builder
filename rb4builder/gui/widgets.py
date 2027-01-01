@@ -427,21 +427,34 @@ class DropZoneFrame(QFrame):
 
 
 class CollapsibleSection(QWidget):
-    """Compact collapsible drawer (e.g. Advanced options), closed by default."""
+    """Compact collapsible drawer (e.g. Advanced options), collapsed by default with optional active badge."""
     toggled = Signal(bool)
 
-    def __init__(self, title='Advanced', expanded=False, parent=None):
+    def __init__(self, title='Advanced', expanded=False, *, collapsed=None, parent=None):
         super().__init__(parent)
         self._title = title
-        self._expanded = bool(expanded)
+        self._expanded = (not bool(collapsed)) if collapsed is not None else bool(expanded)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(6)
 
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(8)
         self.toggle_btn = QPushButton()
         self.toggle_btn.setObjectName('LinkToggle')
         self.toggle_btn.clicked.connect(self.toggle)
-        outer.addWidget(self.toggle_btn)
+        header.addWidget(self.toggle_btn)
+
+        self.badge_label = QLabel('')
+        self.badge_label.setStyleSheet(
+            'background-color: #1e293b; color: #fdba74; border: 1px solid #475569; '
+            'border-radius: 9px; padding: 1px 8px; font-size: 11px; font-weight: 600;'
+        )
+        self.badge_label.setVisible(False)
+        header.addWidget(self.badge_label)
+        header.addStretch()
+        outer.addLayout(header)
 
         self.body = QFrame()
         self.body.setObjectName('Card')
@@ -451,8 +464,16 @@ class CollapsibleSection(QWidget):
         outer.addWidget(self.body)
         self.set_expanded(self._expanded)
 
+    def set_badge(self, text: str = ''):
+        cleaned = str(text or '').strip()
+        self.badge_label.setText(cleaned)
+        self.badge_label.setVisible(bool(cleaned))
+
     def is_expanded(self):
         return self._expanded
+
+    def is_collapsed(self):
+        return not self._expanded
 
     def set_expanded(self, expanded):
         self._expanded = bool(expanded)

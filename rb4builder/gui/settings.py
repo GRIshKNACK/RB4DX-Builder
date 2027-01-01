@@ -22,6 +22,7 @@ DEFAULTS = {
     'ps5_ip': '192.168.6.217',
     'ps5_port': 2121,
     'dlc_content_id': 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001',
+    'dlc_last_built_content_id': '',
     'dlc_pack_title': 'RB4DX Merged DLC Pack',
     'dlc_max_split_gib': 20,
     'window_geometry': '',

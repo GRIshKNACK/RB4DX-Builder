@@ -1,4 +1,4 @@
-"""Tab 2 — Focused DLC Merger (CATEGORY=ac -> combined pkg_ps4_ac_data PKG)."""
+"""Tab 3 — Focused DLC Merger (CATEGORY=ac -> combined pkg_ps4_ac_data PKG)."""
 from pathlib import Path
 import os
 from PySide6.QtCore import Qt, Signal
@@ -9,8 +9,9 @@ from PySide6.QtWidgets import (
 )
 from ..common import ROOT
 from .dlc import (
-    build_dlc_merged_pkgs, inspect_dlc_pkg, is_rivals_expansion_cid,
-    plan_dlc_batches, resolve_dlc_duplicates,
+    build_dlc_merged_pkgs, dlc_item_matches_filter, export_song_list,
+    inspect_dlc_pkg, is_rivals_expansion_cid, next_content_id,
+    plan_dlc_batches, resolve_dlc_duplicates, resolve_initial_dlc_content_id,
 )
 from .preflight import (
     check_workspace_disk_space, confirm_disk_space_or_warn, estimate_dlc_merge_required_bytes,
@@ -23,12 +24,15 @@ class DlcMergerTab(QWidget):
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
     busy_changed = Signal(bool)
+    settings_changed = Signal()
 
     def __init__(self, settings, parent=None):
         super().__init__(parent)
         self.settings = settings
         self.items = []
         self.last_output_dir = None
+        self._last_built_cid = str(self.settings.get('dlc_last_built_content_id') or '').strip()
+        self._active_merge_cid = ''
         self._inspect_worker = None
         self._build_worker = None
         self._updating_table = False
@@ -50,20 +54,43 @@ class DlcMergerTab(QWidget):
         remove_btn.clicked.connect(self._remove_selected)
         clear_btn = QPushButton('Clear')
         clear_btn.clicked.connect(self._clear_all)
+        self.export_btn = QPushButton('Export Song List...')
+        self.export_btn.setEnabled(False)
+        self.export_btn.clicked.connect(self._export_song_list)
         hint = QLabel('Drop PS4 DLC (.pkg) files or folders below — unlockers and duplicates auto-uncheck.')
         hint.setStyleSheet('color: #94a3b8; font-size: 12px;')
         toolbar.addWidget(add_files_btn)
         toolbar.addWidget(add_folder_btn)
         toolbar.addWidget(remove_btn)
         toolbar.addWidget(clear_btn)
+        toolbar.addWidget(self.export_btn)
         toolbar.addSpacing(8)
         toolbar.addWidget(hint, 1)
         layout.addLayout(toolbar)
 
-        # Single drag-and-drop list/table container
+        # Single drag-and-drop list/table container with live search/filter bar
         self.drop_zone = DropZoneFrame(accept_dirs=True, extensions={'.pkg'})
         self.drop_zone.paths_dropped.connect(self._enqueue_paths)
         self.drop_zone._layout.setContentsMargins(6, 6, 6, 6)
+
+        filter_row = QHBoxLayout()
+        filter_row.setContentsMargins(2, 2, 2, 2)
+        filter_row.setSpacing(6)
+        self.filter_edit = QLineEdit()
+        self.filter_edit.setPlaceholderText('Search songs, titles, artists, filenames, or Content IDs...')
+        self.filter_edit.textChanged.connect(self._apply_filter)
+        self.filter_clear_btn = QPushButton('×')
+        self.filter_clear_btn.setObjectName('ClearButton')
+        self.filter_clear_btn.setToolTip('Clear search filter')
+        self.filter_clear_btn.setVisible(False)
+        self.filter_clear_btn.clicked.connect(self.filter_edit.clear)
+        self.filter_count_label = QLabel('')
+        self.filter_count_label.setStyleSheet('color: #94a3b8; font-size: 12px; font-weight: 600;')
+        filter_row.addWidget(self.filter_edit, 1)
+        filter_row.addWidget(self.filter_clear_btn)
+        filter_row.addSpacing(4)
+        filter_row.addWidget(self.filter_count_label)
+        self.drop_zone._layout.addLayout(filter_row)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(['Keep', 'Filename', 'Content ID', 'Songs / Size', 'Status'])
@@ -90,7 +117,9 @@ class DlcMergerTab(QWidget):
         self.title_edit = QLineEdit(self.settings.get('dlc_pack_title', 'RB4DX Merged DLC Pack'))
         cfg_row.addWidget(self.title_edit, 2)
         cfg_row.addWidget(QLabel('Content ID:'))
-        self.cid_edit = QLineEdit(self.settings.get('dlc_content_id', 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'))
+        initial_cid = resolve_initial_dlc_content_id(self.settings)
+        self.cid_edit = QLineEdit(initial_cid)
+        self.cid_edit.setToolTip('Auto-advances after each successful DLC merge; manual edits are preserved.')
         cfg_row.addWidget(self.cid_edit, 2)
         cfg_row.addWidget(QLabel('Split (GiB):'))
         self.split_spin = QSpinBox()
@@ -126,6 +155,7 @@ class DlcMergerTab(QWidget):
     def collect_settings(self):
         return {
             'dlc_content_id': self.cid_edit.text().strip(),
+            'dlc_last_built_content_id': self._last_built_cid,
             'dlc_pack_title': self.title_edit.text().strip(),
             'dlc_max_split_gib': self.split_spin.value(),
         }
@@ -143,6 +173,29 @@ class DlcMergerTab(QWidget):
         if folder:
             self.settings['last_dlc_dir'] = folder
             self._enqueue_paths([Path(folder)])
+
+    def _export_song_list(self):
+        if not self.items:
+            return
+        start_dir = self.settings.get('last_dlc_dir', str(ROOT / 'dist'))
+        default_path = str(Path(start_dir) / 'dlc-song-list.csv')
+        dest, selected_filter = QFileDialog.getSaveFileName(
+            self,
+            'Export DLC Song List',
+            default_path,
+            'CSV Spreadsheet (*.csv);;Text File (*.txt)',
+        )
+        if not dest:
+            return
+        dest_path = Path(dest)
+        if dest_path.suffix.lower() not in ('.csv', '.txt'):
+            dest_path = dest_path.with_suffix('.txt' if 'txt' in (selected_filter or '').lower() else '.csv')
+        try:
+            count = export_song_list(self.items, dest_path)
+            self.log_message.emit(f'Exported {count} song/entry row(s) to {dest_path}')
+        except Exception as exc:
+            self.error_message.emit(f'Song list export failed: {exc}')
+            QMessageBox.critical(self, 'Export Failed', str(exc))
 
     def _enqueue_paths(self, paths):
         pkg_files = []
@@ -187,6 +240,39 @@ class DlcMergerTab(QWidget):
         self.items.extend(new_items)
         resolve_dlc_duplicates(self.items)
         self._refresh_table()
+
+    def _apply_filter(self, _text=None):
+        """Hide non-matching rows in the view without altering underlying items or check states."""
+        query = self.filter_edit.text().strip()
+        self.filter_clear_btn.setVisible(bool(query))
+
+        total_packs = len(self.items)
+        total_songs = sum(len(it.song_shortnames) for it in self.items)
+        visible_packs = 0
+        visible_songs = 0
+
+        for row, it in enumerate(self.items):
+            matched = dlc_item_matches_filter(it, query)
+            if row < self.table.rowCount():
+                self.table.setRowHidden(row, not matched)
+            if matched:
+                visible_packs += 1
+                visible_songs += len(it.song_shortnames)
+
+        if not self.items:
+            self.filter_count_label.setText('')
+        elif total_songs > 0:
+            if query:
+                self.filter_count_label.setText(f'Showing {visible_songs} / {total_songs} songs')
+            else:
+                unit = 'song' if total_songs == 1 else 'songs'
+                self.filter_count_label.setText(f'{total_songs} {unit}')
+        else:
+            if query:
+                self.filter_count_label.setText(f'Showing {visible_packs} / {total_packs} packs')
+            else:
+                unit = 'pack' if total_packs == 1 else 'packs'
+                self.filter_count_label.setText(f'{total_packs} {unit}')
 
     def _refresh_table(self):
         self._updating_table = True
@@ -237,6 +323,7 @@ class DlcMergerTab(QWidget):
                     self.table.setItem(row, col, cell)
         finally:
             self._updating_table = False
+        self._apply_filter()
         self._update_summary()
 
     def _on_item_changed(self, item):
@@ -260,6 +347,7 @@ class DlcMergerTab(QWidget):
                 f'{len(kept)} selected ({total_bytes / (1024**3):.2f} GiB → {len(batches)} PKG) · '
                 f'{excluded} unlocker(s) · {dupes} duplicate(s)'
             )
+        self.export_btn.setEnabled(bool(self.items))
         self.build_btn.setEnabled(bool(kept) and self._build_worker is None)
 
     def _remove_selected(self):
@@ -293,6 +381,7 @@ class DlcMergerTab(QWidget):
                 f'WARNING: Proceeding with low disk space on {disk_check.drive_label} '
                 f'({disk_check.available_gb:.1f} GB free; {disk_check.required_gb:.1f} GB estimated).'
             )
+        self._active_merge_cid = cid
         self.last_output_dir = None
         self.open_out_btn.setEnabled(False)
         self.build_btn.setEnabled(False)
@@ -332,6 +421,19 @@ class DlcMergerTab(QWidget):
         dest, outputs = payload
         self.last_output_dir = Path(dest)
         self.open_out_btn.setEnabled(self.last_output_dir.exists())
+        last_built = ''
+        if outputs and isinstance(outputs[-1], dict) and outputs[-1].get('content_id'):
+            last_built = str(outputs[-1]['content_id']).strip()
+        elif self._active_merge_cid:
+            last_built = self._active_merge_cid
+        if len(last_built) == 36:
+            self._last_built_cid = last_built
+            next_cid = next_content_id(last_built, step=1)
+            self.settings['dlc_last_built_content_id'] = last_built
+            self.settings['dlc_content_id'] = next_cid
+            self.cid_edit.setText(next_cid)
+            self.settings_changed.emit()
+            self.log_message.emit(f'Content ID advanced for next DLC pack: {next_cid}')
         self.progress_changed.emit(1, 1, f'Merged {len(outputs)} DLC PKG(s)')
 
     def _on_merge_failed(self, err):

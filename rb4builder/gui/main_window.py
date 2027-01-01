@@ -155,6 +155,7 @@ class MainWindow(QMainWindow):
         self.dlc_tab.error_message.connect(self.log_drawer.append_error)
         self.dlc_tab.progress_changed.connect(self.log_drawer.set_progress)
         self.dlc_tab.busy_changed.connect(self._on_worker_busy_changed)
+        self.dlc_tab.settings_changed.connect(self.persist_settings)
 
         self.utilities_tab.log_message.connect(self.log_drawer.append_log)
         self.utilities_tab.error_message.connect(self.log_drawer.append_error)

@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+import csv
 import json
 import os
 import re
@@ -28,6 +29,7 @@ class DlcPkgItem:
     title_id: str = ''
     content_id: str = ''
     title: str = ''
+    artist: str = ''
     category: str = ''
     file_paths: list[str] = field(default_factory=list)
     song_shortnames: list[str] = field(default_factory=list)
@@ -217,19 +219,176 @@ def resolve_dlc_duplicates(items):
     return items
 
 
-def increment_content_id(base_cid, batch_index):
-    """Generate sequential 36-char PS4 Content IDs for split DLC packs (batch_index is 0-based)."""
-    cid = base_cid.strip()
-    if batch_index == 0:
+DEFAULT_DLC_CONTENT_ID = 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'
+
+
+def next_content_id(base_cid, step=1):
+    """Compute the next sequential 36-char PS4 Content ID preserving prefix and zero-padding.
+
+    Handles trailing numeric rollover without exceeding the 36-character PS4 Content ID length.
+    """
+    cid = str(base_cid or '').strip()
+    if not cid:
+        cid = DEFAULT_DLC_CONTENT_ID
+    step = int(step)
+    if step <= 0:
         return cid
+
+    target_len = len(cid)
     match = re.search(r'(\d+)$', cid)
     if match:
         digits = match.group(1)
-        num = int(digits) + batch_index
         width = len(digits)
-        return cid[:match.start()] + f'{num:0{width}d}'
-    suffix = f'{batch_index + 1:02d}'
-    return (cid[:-len(suffix)] + suffix) if len(cid) >= len(suffix) else (cid + suffix)
+        prefix = cid[:match.start()]
+        num = int(digits) + step
+        formatted = f'{num:0{width}d}'
+        if len(prefix) + len(formatted) <= target_len:
+            return prefix + formatted
+        # Rollover overflow: keep total length == target_len by trimming the 3rd-segment label prefix
+        overflow = (len(prefix) + len(formatted)) - target_len
+        last_dash = prefix.rfind('-')
+        label_start = last_dash + 1 if last_dash >= 0 else 0
+        available_label = len(prefix) - label_start
+        if overflow <= available_label:
+            return prefix[:len(prefix) - overflow] + formatted
+        # Entire label segment is digits and overflowed: wrap within the segment width
+        seg_width = target_len - label_start
+        wrapped = num % (10 ** seg_width)
+        if wrapped == 0:
+            wrapped = 1
+        return prefix[:label_start] + f'{wrapped:0{seg_width}d}'
+
+    # No trailing digits: append/replace final 2 chars with zero-padded counter
+    suffix = f'{step + 1:02d}'
+    if target_len >= len(suffix):
+        return cid[:-len(suffix)] + suffix
+    return cid + suffix
+
+
+def increment_content_id(base_cid, batch_index):
+    """Generate sequential 36-char PS4 Content IDs for split DLC packs (batch_index is 0-based)."""
+    cid = str(base_cid or '').strip()
+    if batch_index == 0:
+        return cid
+    return next_content_id(cid, step=batch_index)
+
+
+def resolve_initial_dlc_content_id(settings):
+    """Return the pre-filled Content ID for DLC Merger, advancing past the last built ID."""
+    cfg = settings or {}
+    last_built = str(cfg.get('dlc_last_built_content_id') or '').strip()
+    saved_cid = str(cfg.get('dlc_content_id') or '').strip()
+    if last_built and len(last_built) == 36:
+        if not saved_cid or saved_cid == last_built:
+            return next_content_id(last_built, step=1)
+    return saved_cid or DEFAULT_DLC_CONTENT_ID
+
+
+def split_song_title_and_artist(title, artist=''):
+    """Extract (title, artist) cleanly from param.sfo TITLE strings like '\"Everlong\" - Foo Fighters'."""
+    t = str(title or '').strip()
+    a = str(artist or '').strip()
+    if a:
+        return t, a
+    if ' - ' in t:
+        left, right = t.split(' - ', 1)
+        left_clean = left.strip().strip('"').strip("'")
+        right_clean = right.strip()
+        if left_clean and right_clean:
+            return left_clean, right_clean
+    return t, ''
+
+
+def dlc_item_matches_filter(item, query):
+    """Case-insensitive filter across title, artist, shortnames, source filename, and Content ID."""
+    q = str(query or '').strip().casefold()
+    if not q:
+        return True
+    parsed_title, parsed_artist = split_song_title_and_artist(item.title, getattr(item, 'artist', ''))
+    haystacks = [
+        item.title,
+        parsed_title,
+        getattr(item, 'artist', ''),
+        parsed_artist,
+        item.path.name if item.path else '',
+        item.content_id,
+        item.title_id,
+        *(item.song_shortnames or []),
+    ]
+    return any(q in str(h or '').casefold() for h in haystacks)
+
+
+def collect_song_export_rows(items):
+    """Collect sorted song/pack metadata rows for TXT and CSV export."""
+    rows = []
+    for it in (items or []):
+        parsed_title, parsed_artist = split_song_title_and_artist(it.title, getattr(it, 'artist', ''))
+        if it.error:
+            status = f'Error: {it.error}'
+        elif it.is_entitlement:
+            status = 'Unlocker (Excluded)'
+        elif it.duplicate_songs and not it.keep:
+            status = f'Duplicate of {it.duplicate_of}'
+        elif it.keep:
+            status = 'Selected'
+        else:
+            status = 'Skipped'
+        shortnames = list(it.song_shortnames or [])
+        if shortnames:
+            for short in shortnames:
+                rows.append({
+                    'title': parsed_title or short,
+                    'artist': parsed_artist,
+                    'shortname': short,
+                    'source_pkg': it.path.name if it.path else '',
+                    'content_id': it.content_id or '',
+                    'status': status,
+                })
+        else:
+            rows.append({
+                'title': parsed_title or (it.path.stem if it.path else ''),
+                'artist': parsed_artist,
+                'shortname': '',
+                'source_pkg': it.path.name if it.path else '',
+                'content_id': it.content_id or '',
+                'status': status,
+            })
+    rows.sort(key=lambda r: (
+        (r['title'] or r['shortname']).casefold(),
+        r['artist'].casefold(),
+        r['shortname'].casefold(),
+        r['source_pkg'].casefold(),
+    ))
+    return rows
+
+
+def export_song_list(items, dest_path):
+    """Export loaded DLC songs/entries to UTF-8 .csv or human-readable .txt. Returns row count."""
+    dest = Path(dest_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    rows = collect_song_export_rows(items)
+    if dest.suffix.lower() == '.csv':
+        with dest.open('w', encoding='utf-8', newline='') as fh:
+            writer = csv.writer(fh)
+            writer.writerow(['Title', 'Artist', 'Shortname', 'Source PKG', 'Content ID', 'Status'])
+            for r in rows:
+                writer.writerow([
+                    r['title'], r['artist'], r['shortname'],
+                    r['source_pkg'], r['content_id'], r['status'],
+                ])
+    else:
+        lines = [
+            f'RB4DX PKGDX — DLC Song List ({len(rows)} entries from {len(items or [])} PKG(s))',
+            '=' * 72,
+        ]
+        for r in rows:
+            label = f"{r['title']} — {r['artist']}" if r['artist'] else r['title']
+            short_part = f" [{r['shortname']}]" if r['shortname'] else ''
+            meta_parts = [p for p in (r['source_pkg'], r['content_id'], r['status']) if p]
+            meta = f" ({' | '.join(meta_parts)})" if meta_parts else ''
+            lines.append(f'{label}{short_part}{meta}')
+        dest.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return len(rows)
 
 
 def plan_dlc_batches(items, max_split_bytes=0):

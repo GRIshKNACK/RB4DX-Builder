@@ -1584,10 +1584,10 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
 
         repo_root = Path(__file__).resolve().parents[1]
 
-        # 1. Version bump to 0.2.1
-        self.assertEqual(GUI_VERSION, '0.2.1')
+        # 1. Version bump check (0.3.0)
+        self.assertEqual(GUI_VERSION, '0.3.0')
         iss_text = (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8')
-        self.assertIn('#define AppVersion "0.2.1"', iss_text)
+        self.assertIn('#define AppVersion "0.3.0"', iss_text)
 
         # 2. Username / home-path scrubbing + build-report summary + 100-line tail in Copy Diagnostics
         dirty = (
@@ -1618,7 +1618,7 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             username='secretalice',
             home_dir=r'C:\Users\secretalice',
         )
-        self.assertIn('App Version: 0.2.1', diag)
+        self.assertIn(f'App Version: {GUI_VERSION}', diag)
         self.assertIn('build-report.json', diag)
         self.assertIn('warnings_count: 1', diag)
         self.assertIn('last 100 line(s)', diag)
@@ -1676,13 +1676,13 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             copied = drawer.copy_diagnostics_to_clipboard()
             self.assertEqual(drawer.copy_diag_btn.text(), 'Copied!')
             self.assertTrue(drawer._copy_reset_timer.isActive())
-            self.assertIn('App Version: 0.2.1', copied)
+            self.assertIn(f'App Version: {GUI_VERSION}', copied)
             self.assertEqual(QApplication.clipboard().text(), copied)
         finally:
             drawer.close()
 
         fetch_calls = []
-        util_tab = UtilitiesTab({}, update_fetcher=lambda u: (fetch_calls.append(u) or {'tag_name': 'v0.2.2', 'html_url': 'https://github.com/GRIshKNACK/RB4DX-Builder/releases/tag/v0.2.2'}))
+        util_tab = UtilitiesTab({}, update_fetcher=lambda u: (fetch_calls.append(u) or {'tag_name': 'v9.9.9', 'html_url': 'https://github.com/GRIshKNACK/RB4DX-Builder/releases/tag/v9.9.9'}))
         try:
             # Must NEVER query GitHub on startup
             self.assertEqual(fetch_calls, [])
@@ -1698,8 +1698,8 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
                 time.sleep(0.02)
             app.processEvents()
             self.assertEqual(len(fetch_calls), 1)
-            self.assertIn('v0.2.2', util_tab.app_update_label.text())
-            self.assertIn('https://github.com/GRIshKNACK/RB4DX-Builder/releases/tag/v0.2.2', util_tab.app_update_label.text())
+            self.assertIn('v9.9.9', util_tab.app_update_label.text())
+            self.assertIn('https://github.com/GRIshKNACK/RB4DX-Builder/releases/tag/v9.9.9', util_tab.app_update_label.text())
         finally:
             util_tab.close()
             app.processEvents()
@@ -1899,6 +1899,154 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             self.assertIn('PASS', util_with_pkg.verify_status_badge.text())
         finally:
             util_with_pkg.close()
+            app.processEvents()
+
+    def test_dlc_merger_search_filter_export_and_content_id_memory_v030(self):
+        import csv
+        import importlib.util
+        import os
+        from unittest.mock import patch
+        from rb4builder.gui import GUI_VERSION
+        from rb4builder.gui.dlc import (
+            DlcPkgItem, dlc_item_matches_filter, export_song_list,
+            next_content_id, resolve_initial_dlc_content_id,
+        )
+        from rb4builder.gui.settings import load_settings, save_settings
+        from rb4builder.gui.tab_dlc import DlcMergerTab
+
+        repo_root = Path(__file__).resolve().parents[1]
+
+        # 1. Version 0.3.0 consistency across GUI, version_info, Inno Setup, and workflow
+        self.assertEqual(GUI_VERSION, '0.3.0')
+        vi_spec = importlib.util.spec_from_file_location('packaging_version_info_030', repo_root / 'packaging/version_info.py')
+        vi_helper = importlib.util.module_from_spec(vi_spec)
+        vi_spec.loader.exec_module(vi_helper)
+        with os.environ.get('APP_VERSION') and patch.dict(os.environ, {'APP_VERSION': ''}) or patch.dict(os.environ, {}, clear=False):
+            self.assertEqual(vi_helper.read_app_version(repo_root), '0.3.0')
+        self.assertIn('#define AppVersion "0.3.0"', (repo_root / 'packaging/installer.iss').read_text(encoding='utf-8'))
+        self.assertIn("$appVersion = '0.3.0'", (repo_root / '.github/workflows/release-windows.yml').read_text(encoding='utf-8'))
+
+        # 2. Content ID auto-increment helper (default, custom prefix, rollover, no-digits)
+        cid_0001 = 'UP8802-CUSA02084_00-RB4DXDLCMEGA0001'
+        self.assertEqual(next_content_id(cid_0001), 'UP8802-CUSA02084_00-RB4DXDLCMEGA0002')
+        self.assertEqual(len(next_content_id(cid_0001)), 36)
+
+        custom_99 = 'UP8802-CUSA02084_00-MYCUSTOMPACK0099'
+        self.assertEqual(next_content_id(custom_99), 'UP8802-CUSA02084_00-MYCUSTOMPACK0100')
+        self.assertEqual(len(next_content_id(custom_99)), 36)
+
+        rollover = next_content_id('UP8802-CUSA02084_00-RB4DXDLCMEGA9999')
+        self.assertEqual(len(rollover), 36)
+        self.assertEqual(rollover, 'UP8802-CUSA02084_00-RB4DXDLCMEG10000')
+
+        no_digits = next_content_id('UP8802-CUSA02084_00-RB4DXDLCMEGAPACK')
+        self.assertEqual(len(no_digits), 36)
+        self.assertTrue(no_digits.endswith('02'))
+
+        # 3. DLC song search filter & TXT / CSV export formatting + escaping
+        items = [
+            DlcPkgItem(
+                path=self.tmp / 'foo_everlong.pkg',
+                size=42 * 1024 * 1024,
+                title_id='CUSA02084',
+                content_id='UP8802-CUSA02084_00-SONG000000000001',
+                title='"Everlong" - Foo Fighters',
+                song_shortnames=['everlong'],
+                keep=True,
+            ),
+            DlcPkgItem(
+                path=self.tmp / 'comma_pack.pkg',
+                size=65 * 1024 * 1024,
+                title_id='CUSA02084',
+                content_id='UP8802-CUSA02084_00-SONG000000000002',
+                title='Crosby, Stills & "Nash" Pack',
+                artist='CSN, Band',
+                song_shortnames=['suitejudyblueeyes', 'teachyourchildren'],
+                keep=False,
+            ),
+        ]
+        self.assertTrue(dlc_item_matches_filter(items[0], 'FOO FIGHTERS'))
+        self.assertTrue(dlc_item_matches_filter(items[0], 'everlong'))
+        self.assertTrue(dlc_item_matches_filter(items[0], 'SONG000000000001'))
+        self.assertFalse(dlc_item_matches_filter(items[0], 'teachyourchildren'))
+        self.assertTrue(dlc_item_matches_filter(items[1], 'csn, band'))
+        self.assertTrue(dlc_item_matches_filter(items[1], 'comma_pack.pkg'))
+
+        csv_out = self.tmp / 'songs.csv'
+        csv_count = export_song_list(items, csv_out)
+        self.assertEqual(csv_count, 3)
+        with csv_out.open('r', encoding='utf-8', newline='') as fh:
+            parsed_rows = list(csv.reader(fh))
+        self.assertEqual(parsed_rows[0], ['Title', 'Artist', 'Shortname', 'Source PKG', 'Content ID', 'Status'])
+        self.assertEqual(len(parsed_rows), 4)
+        # Properly quoted/escaped comma and quote characters round-trip intact
+        titles_artists = {(r[0], r[1], r[2]) for r in parsed_rows[1:]}
+        self.assertIn(('Everlong', 'Foo Fighters', 'everlong'), titles_artists)
+        self.assertIn(('Crosby, Stills & "Nash" Pack', 'CSN, Band', 'suitejudyblueeyes'), titles_artists)
+
+        txt_out = self.tmp / 'songs.txt'
+        txt_count = export_song_list(items, txt_out)
+        self.assertEqual(txt_count, 3)
+        txt_body = txt_out.read_text(encoding='utf-8')
+        self.assertIn('Everlong — Foo Fighters [everlong]', txt_body)
+        self.assertIn('Crosby, Stills & "Nash" Pack — CSN, Band [teachyourchildren]', txt_body)
+
+        # 4. UI: live filtering hides non-matching rows without losing items/check states, and CID advances + persists across reload
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+
+        settings_file = self.tmp / 'dlc-qol-settings.json'
+        s1 = load_settings(settings_file)
+        tab1 = DlcMergerTab(s1)
+        try:
+            tab1.items = list(items)
+            tab1._refresh_table()
+            self.assertTrue(tab1.export_btn.isEnabled())
+            self.assertEqual(tab1.filter_count_label.text(), '3 songs')
+            self.assertFalse(tab1.table.isRowHidden(0))
+            self.assertFalse(tab1.table.isRowHidden(1))
+
+            # Filter to 'everlong' -> hides row 1, keeps row 0, preserves underlying items and check state
+            tab1.filter_edit.setText('Everlong')
+            self.assertFalse(tab1.table.isRowHidden(0))
+            self.assertTrue(tab1.table.isRowHidden(1))
+            self.assertEqual(tab1.filter_count_label.text(), 'Showing 1 / 3 songs')
+            self.assertEqual(len(tab1.items), 2)
+            self.assertTrue(tab1.items[0].keep)
+            self.assertFalse(tab1.items[1].keep)
+
+            # Clear filter -> restores both rows and exact check states
+            tab1.filter_clear_btn.click()
+            self.assertFalse(tab1.table.isRowHidden(0))
+            self.assertFalse(tab1.table.isRowHidden(1))
+            self.assertEqual(tab1.filter_count_label.text(), '3 songs')
+            self.assertTrue(tab1.items[0].keep)
+            self.assertFalse(tab1.items[1].keep)
+
+            # Simulate successful 2-part DLC merge -> CID advances past last built part (0002 -> 0003) & persists
+            out_dir = self.tmp / 'dlc-out'
+            out_dir.mkdir()
+            tab1.cid_edit.setText('UP8802-CUSA02084_00-MYCUSTOMPACK0001')
+            tab1._active_merge_cid = 'UP8802-CUSA02084_00-MYCUSTOMPACK0001'
+            tab1._on_merge_done((out_dir, [
+                {'content_id': 'UP8802-CUSA02084_00-MYCUSTOMPACK0001'},
+                {'content_id': 'UP8802-CUSA02084_00-MYCUSTOMPACK0002'},
+            ]))
+            self.assertEqual(tab1.cid_edit.text(), 'UP8802-CUSA02084_00-MYCUSTOMPACK0003')
+            save_settings(tab1.collect_settings(), settings_file)
+        finally:
+            tab1.close()
+
+        # Reload settings into a brand-new tab -> pre-fills next unused Content ID (...0003)
+        s2 = load_settings(settings_file)
+        self.assertEqual(s2['dlc_last_built_content_id'], 'UP8802-CUSA02084_00-MYCUSTOMPACK0002')
+        self.assertEqual(resolve_initial_dlc_content_id(s2), 'UP8802-CUSA02084_00-MYCUSTOMPACK0003')
+        tab2 = DlcMergerTab(s2)
+        try:
+            self.assertEqual(tab2.cid_edit.text(), 'UP8802-CUSA02084_00-MYCUSTOMPACK0003')
+        finally:
+            tab2.close()
             app.processEvents()
 
 

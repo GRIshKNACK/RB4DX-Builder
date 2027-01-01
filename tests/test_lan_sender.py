@@ -452,7 +452,7 @@ class LanFtpAndGuiTests(unittest.TestCase):
         newer_pkg.write_bytes(b'\x7fCNT' + b'\x00' * 2048)
         os.utime(newer_pkg, (1800000000, 1800000000))
 
-        self.assertEqual(find_latest_dist_pkg(portable_root), newer_pkg)
+        self.assertEqual(find_latest_dist_pkg(portable_root), newer_pkg.resolve())
         self.assertTrue(bool(detect_local_lan_ip('127.0.0.1')))
 
         # Confirm save_settings strips password keys even if passed explicitly
@@ -483,7 +483,7 @@ class LanFtpAndGuiTests(unittest.TestCase):
 
             # Load Latest Build grabs newest_game.pkg
             loaded = lan.load_latest_build()
-            self.assertEqual(loaded, newer_pkg)
+            self.assertEqual(loaded, newer_pkg.resolve())
             self.assertEqual(lan.selected_pkg_path, newer_pkg.resolve())
 
             # Start HTTP server bound to loopback, then close MainWindow -> MUST stop server cleanly

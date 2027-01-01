@@ -14,8 +14,14 @@ from .inspector import (
 from .preflight import (
     check_workspace_disk_space, confirm_disk_space_or_warn, estimate_game_merge_required_bytes,
 )
+from .rb4dx_nightly import download_nightly_rb4dx_to_inputs
 from .universal import run_builder_task
 from .widgets import CompatibilityBadge, DropZoneFrame, WorkerThread
+
+MISSING_RB4DX_ZIP_HINT = (
+    'Click "Get Nightly" or "Browse ZIP" to add RB4DX-PS4.zip, '
+    'or uncheck "Also apply RB4DX" to merge stock.'
+)
 
 
 class _MergeSlotWidget(DropZoneFrame):
@@ -87,21 +93,36 @@ class GameMergerTab(QWidget):
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
     busy_changed = Signal(bool)
+    deluxe_source_changed = Signal(str, str)  # (path, nightly_badge_text)
 
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, *, app_root=None, nightly_downloader=None, parent=None):
         super().__init__(parent)
         self.settings = settings
+        self._app_root = Path(app_root) if app_root is not None else None
+        self._nightly_downloader = nightly_downloader
         self.base_pkg = None
         self.update_pkg = None
         self.deluxe_path = None
         self.last_output_dir = None
         self._build_warnings = []
         self._worker = None
+        self._nightly_worker = None
 
         self._build_ui()
-        if (ROOT / 'inputs/RB4DX-PS4.zip').is_file():
-            self._set_deluxe(ROOT / 'inputs/RB4DX-PS4.zip')
+        self._restore_saved_deluxe()
         self._refresh_state()
+
+    def _effective_root(self):
+        return self._app_root if self._app_root is not None else ROOT
+
+    def _restore_saved_deluxe(self):
+        saved = str(self.settings.get('saved_deluxe_source') or '').strip()
+        if saved and Path(saved).exists():
+            self._set_deluxe(Path(saved), emit_sync=False)
+            return
+        default_zip = self._effective_root() / 'inputs/RB4DX-PS4.zip'
+        if default_zip.is_file():
+            self._set_deluxe(default_zip, emit_sync=False)
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -156,10 +177,17 @@ class GameMergerTab(QWidget):
         dx_row.addWidget(QLabel('RB4DX ZIP / Folder:'))
         self.dx_label = QLabel('None selected')
         self.dx_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
-        browse_dx = QPushButton('Browse ZIP')
-        browse_dx.clicked.connect(self._browse_deluxe)
+        self.dx_nightly_badge = CompatibilityBadge('')
+        self.dx_nightly_badge.setVisible(False)
+        self.get_nightly_btn = QPushButton('Get Nightly')
+        self.get_nightly_btn.setToolTip('Download latest RB4DX-PS4.zip from GitHub Releases into inputs/RB4DX-PS4.zip')
+        self.get_nightly_btn.clicked.connect(self.start_get_nightly)
+        self.browse_dx_btn = QPushButton('Browse ZIP')
+        self.browse_dx_btn.clicked.connect(self._browse_deluxe)
         dx_row.addWidget(self.dx_label, 1)
-        dx_row.addWidget(browse_dx)
+        dx_row.addWidget(self.dx_nightly_badge)
+        dx_row.addWidget(self.get_nightly_btn)
+        dx_row.addWidget(self.browse_dx_btn)
         dx_outer.addLayout(dx_row)
 
         flags_row = QHBoxLayout()
@@ -190,6 +218,15 @@ class GameMergerTab(QWidget):
         self.warning_banner.setVisible(False)
         layout.addWidget(self.warning_banner)
 
+        # Inline blocker hint shown whenever Also apply RB4DX is checked with no RB4DX ZIP selected
+        self.merge_blocker_hint = QLabel(MISSING_RB4DX_ZIP_HINT)
+        self.merge_blocker_hint.setStyleSheet(
+            'color: #fcd34d; font-size: 12px; font-weight: 600;'
+        )
+        self.merge_blocker_hint.setWordWrap(True)
+        self.merge_blocker_hint.setVisible(False)
+        layout.addWidget(self.merge_blocker_hint)
+
         # Actions
         act = QHBoxLayout()
         act.setSpacing(10)
@@ -211,12 +248,26 @@ class GameMergerTab(QWidget):
         layout.addStretch()
 
     def collect_settings(self):
-        return {
+        data = {
             'apply_rb4dx_on_merge': self.apply_rb4dx_cb.isChecked(),
             'standalone_app': self.standalone_app_cb.isChecked(),
             'allow_sfo_mismatch': self.allow_sfo_mismatch_cb.isChecked(),
             'keep_redundant_files': self.keep_redundant_files_cb.isChecked(),
         }
+        if self.deluxe_path:
+            data['saved_deluxe_source'] = str(self.deluxe_path)
+        return data
+
+    def refresh_readiness(self):
+        """Re-evaluate readiness and button states (called after first-time setup or BYO import)."""
+        if self._deluxe_missing_on_disk():
+            self.deluxe_path = None
+        elif self.deluxe_path is None:
+            self._restore_saved_deluxe()
+        self._refresh_state()
+
+    def _deluxe_missing_on_disk(self):
+        return self.deluxe_path is not None and not Path(self.deluxe_path).exists()
 
     def _active_pkgs(self):
         return [p for p in (self.base_pkg, self.update_pkg) if p is not None]
@@ -239,7 +290,7 @@ class GameMergerTab(QWidget):
         self._refresh_state()
 
     def _browse(self, target_slot):
-        start_dir = self.settings.get('last_game_dir', str(ROOT / 'inputs'))
+        start_dir = self.settings.get('last_game_dir', str(self._effective_root() / 'inputs'))
         files, _ = QFileDialog.getOpenFileNames(
             self, 'Select Base or Update PKG', start_dir, 'PS4 Packages (*.pkg)'
         )
@@ -256,16 +307,90 @@ class GameMergerTab(QWidget):
         self.update_slot.set_pkg(None)
         self._refresh_state()
 
-    def _set_deluxe(self, path):
+    def _set_deluxe(self, path, *, nightly_badge='', emit_sync=True):
         self.deluxe_path = Path(path) if path else None
-        self.dx_label.setText(self.deluxe_path.name if self.deluxe_path else 'None selected')
+        if self.deluxe_path is not None:
+            self.dx_label.setText(self.deluxe_path.name)
+            self.dx_label.setToolTip(str(self.deluxe_path))
+            self.settings['saved_deluxe_source'] = str(self.deluxe_path)
+            if nightly_badge:
+                self.dx_nightly_badge.set_state('ok', nightly_badge, str(self.deluxe_path))
+                self.dx_nightly_badge.setVisible(True)
+            else:
+                self.dx_nightly_badge.setVisible(False)
+        else:
+            self.dx_label.setText('None selected')
+            self.dx_label.setToolTip('')
+            self.dx_nightly_badge.setVisible(False)
         self._refresh_state()
+        if emit_sync and self.deluxe_path is not None:
+            self.deluxe_source_changed.emit(str(self.deluxe_path), nightly_badge)
+
+    def apply_external_deluxe_source(self, path, nightly_badge=''):
+        """Sync RB4DX ZIP selection from another tab without re-emitting signal."""
+        if path and Path(path).exists():
+            self._set_deluxe(Path(path), nightly_badge=nightly_badge, emit_sync=False)
 
     def _browse_deluxe(self):
-        start_dir = self.settings.get('last_deluxe_dir', str(ROOT / 'inputs'))
+        start_dir = self.settings.get('last_deluxe_dir', str(self._effective_root() / 'inputs'))
         path, _ = QFileDialog.getOpenFileName(self, 'Select RB4DX-PS4.zip', start_dir, 'ZIP Archives (*.zip)')
         if path:
-            self._set_deluxe(Path(path))
+            self.settings['last_deluxe_dir'] = str(Path(path).parent)
+            self._set_deluxe(Path(path), emit_sync=True)
+
+    def start_get_nightly(self):
+        """One-click on-demand download of latest RB4DX-PS4.zip into <app_root>/inputs/RB4DX-PS4.zip."""
+        if self._nightly_worker is not None or self._worker is not None:
+            return
+        self.get_nightly_btn.setText('Downloading...')
+        self.cancel_btn.setEnabled(True)
+        self.busy_changed.emit(True)
+
+        downloader = self._nightly_downloader
+        app_root = self._effective_root()
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            if downloader is not None:
+                return downloader(
+                    app_root=app_root,
+                    log_cb=log_cb,
+                    progress_cb=progress_cb,
+                    cancel_check=cancel_check,
+                )
+            return download_nightly_rb4dx_to_inputs(
+                app_root=app_root,
+                log_cb=log_cb,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+
+        self._nightly_worker = WorkerThread(_task)
+        self._nightly_worker.log_line.connect(self.log_message.emit)
+        self._nightly_worker.progress.connect(self.progress_changed.emit)
+        self._nightly_worker.succeeded.connect(self._on_nightly_done)
+        self._nightly_worker.failed.connect(self._on_nightly_failed)
+        self._nightly_worker.finished.connect(self._on_nightly_finished)
+        self._refresh_state()
+        self._nightly_worker.start()
+
+    def _on_nightly_done(self, result):
+        self._set_deluxe(result.path, nightly_badge=result.badge_text, emit_sync=True)
+        self.status_message.emit(result.badge_text)
+
+    def _on_nightly_failed(self, err):
+        if 'cancelled' in str(err).lower():
+            self.log_message.emit('RB4DX Nightly download cancelled.')
+            self.status_message.emit('Nightly download cancelled.')
+            return
+        self.error_message.emit(f'Nightly download failed: {err}')
+        QMessageBox.warning(self, 'RB4DX Nightly Download Failed', str(err))
+
+    def _on_nightly_finished(self):
+        self._nightly_worker = None
+        self.get_nightly_btn.setText('Get Nightly')
+        self.cancel_btn.setEnabled(self._worker is not None)
+        self.busy_changed.emit(False)
+        self._refresh_state()
 
     def _refresh_state(self):
         apply_dx = self.apply_rb4dx_cb.isChecked()
@@ -278,9 +403,23 @@ class GameMergerTab(QWidget):
         profile_id = resolve_profile_for_pkgs(active, fallback=self.settings.get('profile_id', 'us-02.21'))
         res = evaluate_compatibility(mode, active, profile_id)
         self.compat_badge.set_state(res.level, res.badge, res.detail)
-        can_run = res.level in ('ok', 'warn') and self._worker is None
-        if apply_dx and not self.deluxe_path:
-            can_run = False
+
+        busy = self._worker is not None or self._nightly_worker is not None
+        missing_dx = apply_dx and not self.deluxe_path
+
+        # Highlight 'None selected' in amber and show inline blocker hint when RB4DX ZIP is missing
+        if self.deluxe_path is not None:
+            self.dx_label.setStyleSheet('color: #f8fafc; font-weight: 600; font-size: 12px;')
+        elif apply_dx:
+            self.dx_label.setStyleSheet('color: #fcd34d; font-weight: 700; font-size: 12px;')
+        else:
+            self.dx_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
+
+        self.merge_blocker_hint.setVisible(missing_dx)
+        self.get_nightly_btn.setEnabled(not busy)
+        self.browse_dx_btn.setEnabled(not busy)
+
+        can_run = res.level in ('ok', 'warn') and not busy and not missing_dx
         self.merge_btn.setEnabled(can_run)
 
     def _handle_worker_log(self, line):
@@ -296,7 +435,7 @@ class GameMergerTab(QWidget):
             self.log_message.emit(line)
 
     def _start_merge(self):
-        if self._worker is not None:
+        if self._worker is not None or self._nightly_worker is not None:
             return
         apply_dx = self.apply_rb4dx_cb.isChecked()
         active_pkgs = self._active_pkgs()
@@ -329,7 +468,7 @@ class GameMergerTab(QWidget):
         self.cancel_btn.setEnabled(True)
         self.busy_changed.emit(True)
 
-        packager = Path(self.settings.get('last_packager', str(ROOT / 'inputs/tools/orbis-pub-cmd.exe')))
+        packager = Path(self.settings.get('last_packager', str(self._effective_root() / 'inputs/tools/orbis-pub-cmd.exe')))
         standalone_app = self.standalone_app_cb.isChecked() if apply_dx else None
         allow_sfo_mismatch = self.allow_sfo_mismatch_cb.isChecked() if apply_dx else False
         keep_redundant_files = self.keep_redundant_files_cb.isChecked() if apply_dx else False
@@ -355,11 +494,15 @@ class GameMergerTab(QWidget):
         self._worker.succeeded.connect(self._on_done)
         self._worker.failed.connect(self._on_failed)
         self._worker.finished.connect(self._on_finished)
+        self._refresh_state()
         self._worker.start()
 
     def _cancel(self):
         if self._worker is not None:
             self._worker.request_cancel()
+            self.cancel_btn.setEnabled(False)
+        elif self._nightly_worker is not None:
+            self._nightly_worker.request_cancel()
             self.cancel_btn.setEnabled(False)
 
     def _on_done(self, dest):
@@ -374,7 +517,7 @@ class GameMergerTab(QWidget):
 
     def _on_finished(self):
         self._worker = None
-        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(self._nightly_worker is not None)
         self.busy_changed.emit(False)
         self._refresh_state()
 

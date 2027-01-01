@@ -160,6 +160,10 @@ class DlcMergerTab(QWidget):
             'dlc_max_split_gib': self.split_spin.value(),
         }
 
+    def refresh_readiness(self):
+        """Re-evaluate DLC tab readiness/buttons after first-time setup or BYO packager import."""
+        self._update_summary()
+
     def _browse_files(self):
         start_dir = self.settings.get('last_dlc_dir', str(ROOT / 'inputs'))
         files, _ = QFileDialog.getOpenFileNames(self, 'Add PS4 DLC PKGs', start_dir, 'PS4 Packages (*.pkg)')

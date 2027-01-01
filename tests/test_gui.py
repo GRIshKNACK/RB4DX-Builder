@@ -2049,6 +2049,221 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             tab2.close()
             app.processEvents()
 
+    def test_nightly_rb4dx_downloader_cross_tab_sync_missing_hint_and_post_setup_refresh(self):
+        import io
+        import os
+        import time
+        import urllib.error
+        import zipfile
+        from unittest.mock import patch
+        from rb4builder.gui import rb4dx_nightly as nightly_mod
+        from rb4builder.gui.main_window import MainWindow
+        from rb4builder.setup import LLVM_REQUIRED_BINS
+
+        # 1. Asset selection: prefer exact RB4DX-PS4.zip, exclude shadps4, fallback to /releases on 404 prerelease
+        rel_mixed = {
+            'tag_name': 'nightly',
+            'name': 'Rock Band 4 Deluxe Nightly',
+            'assets': [
+                {'name': 'RB4DX-ShadPS4.zip', 'size': 100, 'updated_at': '2026-12-31T00:00:00Z', 'browser_download_url': 'https://example.invalid/shad.zip'},
+                {'name': 'RB4DX-PS4-Alt.zip', 'size': 200, 'updated_at': '2026-12-31T00:00:00Z', 'browser_download_url': 'https://example.invalid/alt.zip'},
+                {'name': 'RB4DX-PS4.zip', 'size': 300, 'updated_at': '2026-12-31T01:00:00Z', 'browser_download_url': 'https://example.invalid/RB4DX-PS4.zip'},
+            ],
+        }
+        chosen = nightly_mod.select_ps4_nightly_asset(rel_mixed)
+        self.assertEqual(chosen.name, 'RB4DX-PS4.zip')
+
+        # Exclude shadps4 when no real PS4 asset exists
+        only_shad = {
+            'tag_name': 'nightly',
+            'assets': [
+                {'name': 'RB4DX-ShadPS4.zip', 'size': 100, 'browser_download_url': 'https://example.invalid/shad.zip'},
+                {'name': 'RB4DX-Xbox.zip', 'size': 100, 'browser_download_url': 'https://example.invalid/xbox.zip'},
+            ],
+        }
+        with self.assertRaisesRegex(RuntimeError, r'Rock-Band-4-Deluxe/releases'):
+            nightly_mod.select_ps4_nightly_asset(only_shad)
+
+        # Prerelease fallback: /releases/latest -> 404, /releases -> returns prerelease list with PS4 ZIP
+        seen_urls = []
+        def prerelease_fetcher(url):
+            seen_urls.append(url)
+            if url == nightly_mod.RB4DX_LATEST_RELEASE_URL:
+                raise urllib.error.HTTPError(url, 404, 'Not Found', hdrs={}, fp=io.BytesIO(b''))
+            return [
+                {'tag_name': 'v1.0', 'prerelease': False, 'assets': []},
+                {'tag_name': 'nightly', 'prerelease': True, 'assets': [
+                    {'name': 'RB4DX-ShadPS4.zip', 'size': 50, 'browser_download_url': 'https://example.invalid/shad.zip'},
+                    {'name': 'RB4DX-Custom-PS4.zip', 'size': 400, 'updated_at': '2026-12-31T02:00:00Z', 'browser_download_url': 'https://example.invalid/ps4.zip'},
+                ]},
+            ]
+        fallback_asset = nightly_mod.fetch_latest_ps4_nightly_asset(fetcher=prerelease_fetcher)
+        self.assertEqual(seen_urls, [nightly_mod.RB4DX_LATEST_RELEASE_URL, nightly_mod.RB4DX_RELEASES_URL])
+        self.assertEqual(fallback_asset.name, 'RB4DX-Custom-PS4.zip')
+
+        # Rate-limit (403/429) and offline (URLError) give actionable messages linking to Releases page
+        for code in (403, 429):
+            with self.assertRaisesRegex(RuntimeError, r'rate limit.*Rock-Band-4-Deluxe/releases'):
+                nightly_mod.fetch_latest_ps4_nightly_asset(
+                    fetcher=lambda u, c=code: (_ for _ in ()).throw(urllib.error.HTTPError(u, c, 'limit', hdrs={}, fp=io.BytesIO(b'')))
+                )
+        with self.assertRaisesRegex(RuntimeError, r'offline.*Rock-Band-4-Deluxe/releases'):
+            nightly_mod.fetch_latest_ps4_nightly_asset(
+                fetcher=lambda u: (_ for _ in ()).throw(urllib.error.URLError('offline'))
+            )
+
+        # 2. Streaming download -> .part atomic replace -> ZIP validation (valid + corrupt rejection)
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, 'w') as zf:
+            zf.writestr('RB4DX/ps4/config/rb_config.dta_dta_ps4', b'cfg')
+            zf.writestr('RB4DX/ps4/dx/menu.dta_dta_ps4', b'menu')
+        valid_zip_bytes = zip_buf.getvalue()
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, data):
+                super().__init__(data)
+                self.headers = {'Content-Length': str(len(data))}
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                self.close()
+
+        app_root = self.tmp / 'nightly-app'
+        app_root.mkdir()
+        prog_events = []
+        dl_res = nightly_mod.download_nightly_rb4dx_to_inputs(
+            app_root=app_root,
+            fetcher=lambda _u: rel_mixed,
+            opener=lambda _u: _FakeResp(valid_zip_bytes),
+            progress_cb=lambda cur, tot, msg: prog_events.append((cur, tot, msg)),
+        )
+        self.assertEqual(dl_res.path, (app_root / 'inputs/RB4DX-PS4.zip').resolve())
+        self.assertTrue(dl_res.path.is_file())
+        self.assertFalse((app_root / 'inputs/RB4DX-PS4.zip.part').exists())
+        self.assertTrue(zipfile.is_zipfile(dl_res.path))
+        self.assertIn('Nightly updated', dl_res.badge_text)
+        self.assertGreaterEqual(len(prog_events), 2)
+
+        # Corrupt download MUST fail ZIP verification, clean up .part, and preserve existing valid ZIP
+        with self.assertRaisesRegex(RuntimeError, r'not a valid ZIP'):
+            nightly_mod.download_nightly_rb4dx_to_inputs(
+                app_root=app_root,
+                fetcher=lambda _u: rel_mixed,
+                opener=lambda _u: _FakeResp(b'NOT A ZIP FILE'),
+            )
+        self.assertFalse((app_root / 'inputs/RB4DX-PS4.zip.part').exists())
+        self.assertEqual(dl_res.path.read_bytes(), valid_zip_bytes)
+
+        # 3. GUI end-to-end: zero network on startup, amber missing-ZIP hint, Get Nightly sync across both tabs,
+        #    post-setup immediate tab refresh, and saved ZIP auto-restore on relaunch
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+
+        clean_root = self.tmp / 'fresh-install-root'
+        clean_root.mkdir()
+        settings_file = self.tmp / 'fresh-install-settings.json'
+
+        cid = 'UP8802-CUSA02084_00-ROCKBAND4PS40000'
+        base_pkg = _write_fake_pkg(
+            self.tmp / 'rb4_base.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'},
+        )
+        upd_pkg = _write_fake_pkg(
+            self.tmp / 'rb4_upd.pkg', cid,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+        )
+
+        def fake_setup_runner(root, log_cb=None, progress_cb=None, cancel_check=None):
+            cache = Path(root) / '.cache'
+            (cache / 'tools/pkgtool-win-x64').mkdir(parents=True, exist_ok=True)
+            (cache / 'tools/pkgtool-win-x64/PkgTool.Local.exe').write_bytes(b'MZ')
+            llvm_bin = cache / 'tools/llvm-18.1.8/bin'
+            llvm_bin.mkdir(parents=True, exist_ok=True)
+            for name in LLVM_REQUIRED_BINS:
+                (llvm_bin / name).write_bytes(b'MZ')
+            (cache / 'oo-sdk/include').mkdir(parents=True, exist_ok=True)
+            (cache / 'oo-sdk/include/stdio.h').write_text('// ok\n', encoding='utf-8')
+            (cache / 'oo-sdk/bin/windows').mkdir(parents=True, exist_ok=True)
+            (cache / 'oo-sdk/bin/windows/create-fself.exe').write_bytes(b'MZ')
+            (cache / 'setup.json').write_text('{"mode":"native-windows"}\n', encoding='utf-8')
+            return True
+
+        # Ensure zero automatic network calls on MainWindow startup
+        with patch.object(nightly_mod.urllib.request, 'urlopen', side_effect=AssertionError('Unexpected startup network call')):
+            win = MainWindow(
+                settings_path=settings_file,
+                app_root=clean_root,
+                dotnet_detector=lambda: '8.0.404',
+                setup_runner=fake_setup_runner,
+            )
+        try:
+            # Load Base + Update in Game Merger and toggle Also apply RB4DX without a ZIP
+            win.merger_tab._handle_drop([base_pkg, upd_pkg], 'base')
+            win.merger_tab.apply_rb4dx_cb.setChecked(True)
+            self.assertFalse(win.merger_tab.merge_btn.isEnabled())
+            self.assertFalse(win.merger_tab.merge_blocker_hint.isHidden())
+            self.assertIn('Get Nightly', win.merger_tab.merge_blocker_hint.text())
+            self.assertIn('#fcd34d', win.merger_tab.dx_label.styleSheet())
+
+            # Unchecking Also apply RB4DX hides hint & enables stock merge immediately
+            win.merger_tab.apply_rb4dx_cb.setChecked(False)
+            self.assertTrue(win.merger_tab.merge_blocker_hint.isHidden())
+            self.assertTrue(win.merger_tab.merge_btn.isEnabled())
+
+            # Re-check Also apply RB4DX, run First-Time Setup -> refreshes all tabs cleanly without restart
+            win.merger_tab.apply_rb4dx_cb.setChecked(True)
+            win._active_workers = 1  # simulate stale busy lock
+            win.byo_card.start_first_time_setup()
+            deadline = time.monotonic() + 5.0
+            while win.byo_card._setup_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            self.assertEqual(win._active_workers, 0)
+            self.assertTrue(win.byo_card.readiness.toolchain.ready)
+
+            # Click Get Nightly in Game Merger -> downloads into clean_root/inputs/RB4DX-PS4.zip and syncs to BOTH tabs
+            win.merger_tab._nightly_downloader = lambda **kw: nightly_mod.download_nightly_rb4dx_to_inputs(
+                app_root=kw['app_root'],
+                fetcher=lambda _u: rel_mixed,
+                opener=lambda _u: _FakeResp(valid_zip_bytes),
+                log_cb=kw.get('log_cb'),
+                progress_cb=kw.get('progress_cb'),
+                cancel_check=kw.get('cancel_check'),
+            )
+            win.merger_tab.start_get_nightly()
+            deadline = time.monotonic() + 5.0
+            while win.merger_tab._nightly_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+
+            expected_zip = (clean_root / 'inputs/RB4DX-PS4.zip').resolve()
+            self.assertTrue(expected_zip.is_file())
+            self.assertEqual(win.merger_tab.deluxe_path, expected_zip)
+            self.assertEqual(win.updater_tab.deluxe_path, expected_zip)
+            self.assertTrue(win.merger_tab.merge_blocker_hint.isHidden())
+            self.assertTrue(win.merger_tab.merge_btn.isEnabled())
+            self.assertFalse(win.merger_tab.dx_nightly_badge.isHidden())
+            self.assertFalse(win.updater_tab.dx_nightly_badge.isHidden())
+        finally:
+            win.close()
+            app.processEvents()
+
+        # Relaunch MainWindow with same settings -> saved RB4DX-PS4.zip auto-restored in BOTH tabs
+        win2 = MainWindow(
+            settings_path=settings_file,
+            app_root=clean_root,
+            dotnet_detector=lambda: '8.0.404',
+        )
+        try:
+            self.assertEqual(win2.merger_tab.deluxe_path.resolve(), expected_zip)
+            self.assertEqual(win2.updater_tab.deluxe_path.resolve(), expected_zip)
+        finally:
+            win2.close()
+            app.processEvents()
+
 
 if __name__ == '__main__':
     unittest.main()

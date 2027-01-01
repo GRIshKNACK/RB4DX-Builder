@@ -284,6 +284,7 @@ class ByoToolsSetupCard(QFrame):
         self._setup_runner = setup_runner
         self._configured_path = None
         self._setup_worker = None
+        self._setup_succeeded = False
         self.readiness = None
 
         self.setObjectName('Card')
@@ -418,6 +419,7 @@ class ByoToolsSetupCard(QFrame):
                 root=root, log_cb=log_cb, progress_cb=progress_cb, cancel_check=cancel_check,
             )
 
+        self._setup_succeeded = False
         self._setup_worker = WorkerThread(_task)
         self._setup_worker.log_line.connect(self.log_message.emit)
         self._setup_worker.progress.connect(self.progress_changed.emit)
@@ -427,11 +429,12 @@ class ByoToolsSetupCard(QFrame):
         self._setup_worker.start()
 
     def _on_setup_succeeded(self, _res):
+        self._setup_succeeded = True
         self.log_message.emit('Native first-time setup completed successfully.')
         self.status_message.emit('Native toolchain cache ready.')
-        self.setup_completed.emit()
 
     def _on_setup_failed(self, err):
+        self._setup_succeeded = False
         self.error_message.emit(f'First-time setup failed: {err}')
         QMessageBox.critical(self, 'First-Time Setup Failed', str(err))
 
@@ -440,6 +443,9 @@ class ByoToolsSetupCard(QFrame):
         self.run_setup_btn.setText('Run First-Time Setup')
         self.refresh_btn.setEnabled(True)
         self.refresh_visibility(self._configured_path)
+        if self._setup_succeeded:
+            self._setup_succeeded = False
+            self.setup_completed.emit()
 
     def _open_tools_folder(self):
         folder = byo_tools_dir(self._root)

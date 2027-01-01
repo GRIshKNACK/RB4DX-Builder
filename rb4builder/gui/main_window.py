@@ -115,8 +115,8 @@ class MainWindow(QMainWindow):
         root.addWidget(self.byo_card)
 
         self.tabs = QTabWidget()
-        self.updater_tab = UpdaterTab(self.settings)
-        self.merger_tab = GameMergerTab(self.settings)
+        self.updater_tab = UpdaterTab(self.settings, app_root=self._app_root)
+        self.merger_tab = GameMergerTab(self.settings, app_root=self._app_root)
         self.dlc_tab = DlcMergerTab(self.settings)
         self.utilities_tab = UtilitiesTab(self.settings, app_root=self._app_root)
         self.tabs.addTab(self.updater_tab, 'RB4DX Updater')
@@ -135,6 +135,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self.log_drawer)
 
         self.byo_card.packager_imported.connect(self._on_byo_packager_imported)
+        self.byo_card.setup_completed.connect(self._on_first_time_setup_completed)
         self.byo_card.log_message.connect(self.log_drawer.append_log)
         self.byo_card.status_message.connect(self.log_drawer.status_label.setText)
         self.byo_card.error_message.connect(self.log_drawer.append_error)
@@ -142,6 +143,8 @@ class MainWindow(QMainWindow):
         self.updater_tab.packager_edit.textChanged.connect(
             lambda txt: self.byo_card.refresh_visibility(configured_path=txt.strip())
         )
+        self.updater_tab.deluxe_source_changed.connect(self._on_updater_deluxe_changed)
+        self.merger_tab.deluxe_source_changed.connect(self._on_merger_deluxe_changed)
 
         for tab in (self.updater_tab, self.merger_tab):
             tab.log_message.connect(self.log_drawer.append_log)
@@ -196,12 +199,39 @@ class MainWindow(QMainWindow):
         if not self.isActiveWindow():
             QApplication.alert(self, 0)
 
+    def _refresh_all_tabs_readiness(self):
+        """Refresh readiness & action buttons across all tabs without requiring an app restart."""
+        if (self.updater_tab._worker is None and self.updater_tab._download_worker is None
+                and self.merger_tab._worker is None and self.merger_tab._nightly_worker is None
+                and self.dlc_tab._build_worker is None):
+            self._active_workers = 0
+            self.log_drawer.stop_activity()
+        self.updater_tab.refresh_readiness()
+        self.merger_tab.refresh_readiness()
+        self.dlc_tab.refresh_readiness()
+        self.utilities_tab.refresh_packager_availability()
+
+    def _on_first_time_setup_completed(self):
+        self.byo_card.refresh_visibility(configured_path=self.settings.get('last_packager'))
+        self._refresh_all_tabs_readiness()
+
     def _on_byo_packager_imported(self, installed_path):
         self.settings['last_packager'] = installed_path
         self.updater_tab.packager_edit.setText(installed_path)
         self.byo_card.refresh_visibility(configured_path=installed_path)
-        self.utilities_tab.refresh_packager_availability()
+        self._refresh_all_tabs_readiness()
+        self.persist_settings()
         self.log_drawer.append_log(f'Imported BYO packager into tools folder: {installed_path}')
+
+    def _on_updater_deluxe_changed(self, path, nightly_badge):
+        self.settings['saved_deluxe_source'] = path
+        self.merger_tab.apply_external_deluxe_source(path, nightly_badge)
+        self.persist_settings()
+
+    def _on_merger_deluxe_changed(self, path, nightly_badge):
+        self.settings['saved_deluxe_source'] = path
+        self.updater_tab.apply_external_deluxe_source(path, nightly_badge)
+        self.persist_settings()
 
     def _on_tab_changed(self, index):
         if index == 3:

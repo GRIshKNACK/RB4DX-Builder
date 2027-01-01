@@ -15,6 +15,7 @@ from .inspector import (
 from .preflight import (
     check_workspace_disk_space, confirm_disk_space_or_warn, estimate_rb4dx_update_required_bytes,
 )
+from .rb4dx_nightly import download_nightly_rb4dx_to_inputs
 from .universal import get_compiled_eboot_cache, run_rb4dx_updater_task
 from .updater import (
     check_github_updates, download_nightly_asset, load_nightly_cache_meta,
@@ -31,10 +32,13 @@ class UpdaterTab(QWidget):
     error_message = Signal(str)
     progress_changed = Signal(int, int, str)
     busy_changed = Signal(bool)
+    deluxe_source_changed = Signal(str, str)  # (path, nightly_badge_text)
 
-    def __init__(self, settings, parent=None):
+    def __init__(self, settings, *, app_root=None, nightly_downloader=None, parent=None):
         super().__init__(parent)
         self.settings = settings
+        self._app_root = Path(app_root) if app_root is not None else None
+        self._nightly_downloader = nightly_downloader
         self.pkg_info = None
         self.deluxe_path = None
         self.latest_ps4_asset = None
@@ -47,6 +51,9 @@ class UpdaterTab(QWidget):
 
         self._build_ui()
         self._restore_saved_inputs()
+
+    def _effective_root(self):
+        return self._app_root if self._app_root is not None else ROOT
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -107,9 +114,14 @@ class UpdaterTab(QWidget):
         dx_top.setSpacing(6)
         dx_title = QLabel('RB4DX Nightly')
         dx_title.setStyleSheet('font-weight: 700; color: #f8fafc;')
-        self.deluxe_file_label = QLabel('Drop local RB4DX-PS4.zip or click Check for Updates below')
+        self.deluxe_file_label = QLabel('Drop local RB4DX-PS4.zip or click Get Nightly')
         self.deluxe_file_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
-        self.browse_dx_zip_btn = QPushButton('ZIP')
+        self.dx_nightly_badge = CompatibilityBadge('')
+        self.dx_nightly_badge.setVisible(False)
+        self.get_nightly_btn = QPushButton('Get Nightly')
+        self.get_nightly_btn.setToolTip('Download latest RB4DX-PS4.zip from GitHub Releases into inputs/RB4DX-PS4.zip')
+        self.get_nightly_btn.clicked.connect(self.start_get_nightly)
+        self.browse_dx_zip_btn = QPushButton('Browse ZIP')
         self.browse_dx_zip_btn.clicked.connect(self._browse_deluxe_zip)
         self.browse_dx_dir_btn = QPushButton('Folder')
         self.browse_dx_dir_btn.clicked.connect(self._browse_deluxe_dir)
@@ -120,6 +132,8 @@ class UpdaterTab(QWidget):
         dx_top.addWidget(dx_title)
         dx_top.addSpacing(8)
         dx_top.addWidget(self.deluxe_file_label, 1)
+        dx_top.addWidget(self.dx_nightly_badge)
+        dx_top.addWidget(self.get_nightly_btn)
         dx_top.addWidget(self.browse_dx_zip_btn)
         dx_top.addWidget(self.browse_dx_dir_btn)
         dx_top.addWidget(self.clear_dx_btn)
@@ -240,18 +254,24 @@ class UpdaterTab(QWidget):
         layout.addStretch()
 
     def _restore_saved_inputs(self):
+        base = self._effective_root()
         saved_pkg = self.settings.get('saved_rb4_pkg') or ''
         if saved_pkg and Path(saved_pkg).is_file():
             self._set_pkg(Path(saved_pkg), silent=True)
-        elif (ROOT / 'inputs/update.pkg').is_file():
-            self._set_pkg(ROOT / 'inputs/update.pkg', silent=True)
+        elif (base / 'inputs/update.pkg').is_file():
+            self._set_pkg(base / 'inputs/update.pkg', silent=True)
 
         saved_dx = self.settings.get('saved_deluxe_source') or ''
         if saved_dx and Path(saved_dx).exists():
-            self._set_deluxe(Path(saved_dx))
-        elif (ROOT / 'inputs/RB4DX-PS4.zip').is_file():
-            self._set_deluxe(ROOT / 'inputs/RB4DX-PS4.zip')
+            self._set_deluxe(Path(saved_dx), emit_sync=False)
+        elif (base / 'inputs/RB4DX-PS4.zip').is_file():
+            self._set_deluxe(base / 'inputs/RB4DX-PS4.zip', emit_sync=False)
 
+        self._refresh_eboot_cache_label()
+        self._refresh_state()
+
+    def refresh_readiness(self):
+        """Re-evaluate readiness and button states after first-time setup or BYO packager import."""
         self._refresh_eboot_cache_label()
         self._refresh_state()
 
@@ -359,7 +379,11 @@ class UpdaterTab(QWidget):
         else:
             self.plugin_warn_label.setVisible(False)
 
-        self.build_btn.setEnabled(can_build)
+        busy = self._worker is not None or self._download_worker is not None
+        self.get_nightly_btn.setEnabled(not busy)
+        self.browse_dx_zip_btn.setEnabled(not busy)
+        self.browse_dx_dir_btn.setEnabled(not busy)
+        self.build_btn.setEnabled(can_build and not busy)
 
     def _on_pkg_dropped(self, paths):
         if paths:
@@ -376,12 +400,13 @@ class UpdaterTab(QWidget):
     def _clear_pkg(self):
         self._set_pkg(None)
 
-    def _set_deluxe(self, path):
+    def _set_deluxe(self, path, *, nightly_badge='', emit_sync=True):
         self.deluxe_path = Path(path) if path else None
         if self.deluxe_path is None:
             self.deluxe_drop.set_filled(False)
-            self.deluxe_file_label.setText('Drop local RB4DX-PS4.zip or click Check for Updates below')
+            self.deluxe_file_label.setText('Drop local RB4DX-PS4.zip or click Get Nightly')
             self.deluxe_file_label.setStyleSheet('color: #94a3b8; font-size: 12px;')
+            self.dx_nightly_badge.setVisible(False)
             self.clear_dx_btn.setVisible(False)
         else:
             self.deluxe_drop.set_filled(True)
@@ -389,8 +414,21 @@ class UpdaterTab(QWidget):
             self.deluxe_file_label.setText(self.deluxe_path.name + size_txt)
             self.deluxe_file_label.setStyleSheet('color: #f8fafc; font-weight: 600;')
             self.deluxe_file_label.setToolTip(str(self.deluxe_path))
+            self.settings['saved_deluxe_source'] = str(self.deluxe_path)
+            if nightly_badge:
+                self.dx_nightly_badge.set_state('ok', nightly_badge, str(self.deluxe_path))
+                self.dx_nightly_badge.setVisible(True)
+            else:
+                self.dx_nightly_badge.setVisible(False)
             self.clear_dx_btn.setVisible(True)
         self._refresh_state()
+        if emit_sync and self.deluxe_path is not None:
+            self.deluxe_source_changed.emit(str(self.deluxe_path), nightly_badge)
+
+    def apply_external_deluxe_source(self, path, nightly_badge=''):
+        """Sync RB4DX ZIP selection from Game Merger tab without re-emitting signal."""
+        if path and Path(path).exists():
+            self._set_deluxe(Path(path), nightly_badge=nightly_badge, emit_sync=False)
 
     def _on_deluxe_dropped(self, paths):
         if paths:
@@ -476,38 +514,72 @@ class UpdaterTab(QWidget):
         self.nightly_status_label.setText('Update check failed.')
         self.error_message.emit(f'GitHub update check failed: {err}')
 
-    def _download_latest_nightly(self):
-        if self.latest_ps4_asset is None or self._download_worker is not None:
+    def start_get_nightly(self):
+        """One-click on-demand download of latest RB4DX-PS4.zip into <app_root>/inputs/RB4DX-PS4.zip."""
+        if self._download_worker is not None or self._worker is not None:
             return
-        asset = self.latest_ps4_asset
+        self.get_nightly_btn.setText('Downloading...')
         self.download_nightly_btn.setEnabled(False)
-        self.log_message.emit(f'Downloading {asset.name} into .cache/nightlies/...')
+        self.cancel_btn.setEnabled(True)
+        self.busy_changed.emit(True)
+
+        downloader = self._nightly_downloader
+        app_root = self._effective_root()
 
         def _task(log_cb=None, progress_cb=None, cancel_check=None):
-            return download_nightly_asset(
-                asset,
-                progress_cb=lambda cur, tot: progress_cb(cur, tot, f'Downloading {asset.name}...') if progress_cb else None,
+            if downloader is not None:
+                return downloader(
+                    app_root=app_root,
+                    log_cb=log_cb,
+                    progress_cb=progress_cb,
+                    cancel_check=cancel_check,
+                )
+            return download_nightly_rb4dx_to_inputs(
+                app_root=app_root,
+                log_cb=log_cb,
+                progress_cb=progress_cb,
                 cancel_check=cancel_check,
             )
 
         self._download_worker = WorkerThread(_task)
+        self._download_worker.log_line.connect(self.log_message.emit)
         self._download_worker.progress.connect(self.progress_changed.emit)
-        self._download_worker.succeeded.connect(self._on_nightly_downloaded)
+        self._download_worker.succeeded.connect(self._on_quick_nightly_downloaded)
         self._download_worker.failed.connect(self._on_download_failed)
         self._download_worker.finished.connect(self._clear_download_worker)
+        self._refresh_state()
         self._download_worker.start()
+
+    def _on_quick_nightly_downloaded(self, result):
+        self._set_deluxe(result.path, nightly_badge=result.badge_text, emit_sync=True)
+        self.nightly_status_label.setText(result.badge_text)
+        self.status_message.emit(result.badge_text)
+
+    def _download_latest_nightly(self):
+        if self.latest_ps4_asset is None or self._download_worker is not None or self._worker is not None:
+            return
+        self.start_get_nightly()
 
     def _clear_download_worker(self):
         self._download_worker = None
+        self.get_nightly_btn.setText('Get Nightly')
         self.download_nightly_btn.setEnabled(self.latest_ps4_asset is not None)
+        self.cancel_btn.setEnabled(self._worker is not None)
+        self.busy_changed.emit(False)
+        self._refresh_state()
 
     def _on_nightly_downloaded(self, entry):
-        self._set_deluxe(entry['path'])
+        self._set_deluxe(entry['path'], nightly_badge=f"{entry['name']} · Nightly updated", emit_sync=True)
         self.log_message.emit(f"Downloaded {entry['name']} (SHA-256: {entry['sha256']})")
         self.progress_changed.emit(1, 1, f"Downloaded {entry['name']}")
 
     def _on_download_failed(self, err):
+        if 'cancelled' in str(err).lower():
+            self.log_message.emit('RB4DX Nightly download cancelled.')
+            self.status_message.emit('Nightly download cancelled.')
+            return
         self.error_message.emit(f'Nightly download failed: {err}')
+        QMessageBox.warning(self, 'RB4DX Nightly Download Failed', str(err))
 
     def _handle_worker_log(self, line):
         if line.strip().startswith('WARNING:'):
@@ -585,6 +657,9 @@ class UpdaterTab(QWidget):
     def _cancel_build(self):
         if self._worker is not None:
             self._worker.request_cancel()
+            self.cancel_btn.setEnabled(False)
+        elif self._download_worker is not None:
+            self._download_worker.request_cancel()
             self.cancel_btn.setEnabled(False)
 
     def _on_build_done(self, dest):

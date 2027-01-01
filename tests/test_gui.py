@@ -1704,6 +1704,203 @@ class GuiDlcAndWorkspaceTests(unittest.TestCase):
             util_tab.close()
             app.processEvents()
 
+    def test_standalone_pkg_inspector_npbind_badges_streaming_sha256_and_img_verify(self):
+        import hashlib
+        import json
+        import os
+        import struct
+        import time
+        from unittest.mock import patch
+        from rb4builder.gui import pkg_verifier as pv_mod
+        from rb4builder.gui.tab_utilities import UtilitiesTab
+
+        def _write_pkg_with_npbind(path, content_id, sfo_dict, npbind_bytes=None, npbind_encrypted=False):
+            sfo = _make_sfo(sfo_dict)
+            entries = [(0x1000, 0, 0, sfo)]
+            if npbind_bytes is not None:
+                flags1 = 0x80000000 if npbind_encrypted else 0
+                entries.append((pv_mod.NPBIND_ENTRY_ID, flags1, 0x3000 if npbind_encrypted else 0, npbind_bytes))
+            table_off = 0x100
+            data_cursor = table_off + len(entries) * 32
+            header = bytearray(table_off)
+            header[0:4] = b'\x7fCNT'
+            struct.pack_into('>I', header, 0x10, len(entries))
+            struct.pack_into('>I', header, 0x18, table_off)
+            header[0x40:0x40 + len(content_id)] = content_id.encode('ascii')
+            table = bytearray()
+            payload = bytearray()
+            for eid, f1, f2, blob in entries:
+                table.extend(struct.pack('>IIIIII', eid, 0, f1, f2, data_cursor, len(blob)) + b'\x00' * 8)
+                payload.extend(blob)
+                data_cursor += len(blob)
+            path.write_bytes(bytes(header) + bytes(table) + bytes(payload))
+            return path
+
+        body = bytearray(512)
+        body[0:4] = bytes.fromhex('d294a018')
+        body[0x80:0x80 + 12] = b'NPWR09056_00'
+        valid_npbind = bytes(body) + hashlib.sha1(body).digest()
+        zero_npbind = b'\x00' * 532
+
+        cid_rb4 = 'UP8802-CUSA02084_00-ROCKBAND4PS40000'
+        cid_other = 'UP0001-CUSA99999_00-OTHERGAMEPS40000'
+
+        # 1. Valid RB4 patched standalone PKG + valid npbind.dat
+        patched_dir = self.tmp / 'insp-patched'
+        patched_dir.mkdir()
+        patched_pkg = _write_pkg_with_npbind(
+            patched_dir / 'UP8802-CUSA02084_00-ROCKBAND4PS40000-A0100-V0221.pkg',
+            cid_rb4,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '02.21'},
+            npbind_bytes=valid_npbind,
+        )
+        (patched_dir / 'build-report.json').write_text(json.dumps({
+            'package': {'output_name': patched_pkg.name},
+            'executable': {'output_sha256': 'c' * 64},
+        }), encoding='utf-8')
+        res_patched = pv_mod.inspect_standalone_pkg(patched_pkg, root=self.tmp)
+        self.assertEqual(res_patched.pkg_info.title_id, 'CUSA02084')
+        self.assertEqual(res_patched.pkg_info.effective_version, '02.21')
+        self.assertIn('Standalone App', res_patched.package_type)
+        self.assertEqual(res_patched.rb4dx_status.badge, 'RB4DX Patched')
+        self.assertEqual(res_patched.rb4dx_status.level, 'ok')
+        self.assertEqual(res_patched.npbind_status.badge, 'Valid')
+        self.assertEqual(res_patched.npbind_status.level, 'ok')
+
+        # 2. Stock RB4 standalone PKG with zeroed/invalid npbind.dat
+        stock_pkg = _write_pkg_with_npbind(
+            self.tmp / 'stock_zero_npbind.pkg',
+            cid_rb4,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '02.21'},
+            npbind_bytes=zero_npbind,
+        )
+        res_stock = pv_mod.inspect_standalone_pkg(stock_pkg, root=self.tmp)
+        self.assertEqual(res_stock.rb4dx_status.badge, 'Stock')
+        self.assertEqual(res_stock.npbind_status.badge, 'Zeroed / Invalid')
+        self.assertEqual(res_stock.npbind_status.level, 'block')
+
+        # 3. Non-RB4 PKG with no npbind.dat & DLC PKG (ac) -> Non-RB4 / N/A + Not Present / N/A
+        other_pkg = _write_pkg_with_npbind(
+            self.tmp / 'other_game.pkg',
+            cid_other,
+            {'TITLE_ID': 'CUSA99999', 'CATEGORY': 'gd', 'APP_VER': '01.00', 'VERSION': '01.00'},
+            npbind_bytes=None,
+        )
+        res_other = pv_mod.inspect_standalone_pkg(other_pkg, root=self.tmp)
+        self.assertEqual(res_other.rb4dx_status.badge, 'Non-RB4 / N/A')
+        self.assertEqual(res_other.npbind_status.badge, 'Not Present / N/A')
+
+        dlc_pkg = _write_pkg_with_npbind(
+            self.tmp / 'song_dlc.pkg',
+            'UP8802-CUSA02084_00-SONG000000000001',
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'ac', 'VERSION': '01.00'},
+            npbind_bytes=valid_npbind,
+        )
+        res_dlc = pv_mod.inspect_standalone_pkg(dlc_pkg, root=self.tmp)
+        self.assertEqual(res_dlc.rb4dx_status.badge, 'Non-RB4 / N/A')
+        self.assertEqual(res_dlc.npbind_status.badge, 'Not Present / N/A')
+
+        # 4. Encrypted NPBIND_DAT when PkgTool.Local.exe is absent -> Encrypted (Run Setup)
+        enc_pkg = _write_pkg_with_npbind(
+            self.tmp / 'encrypted_npbind.pkg',
+            cid_rb4,
+            {'TITLE_ID': 'CUSA02084', 'CATEGORY': 'gp', 'APP_VER': '02.21', 'VERSION': '01.00'},
+            npbind_bytes=b'\xab' * 532,
+            npbind_encrypted=True,
+        )
+        res_enc = pv_mod.inspect_standalone_pkg(enc_pkg, root=self.tmp)
+        self.assertEqual(res_enc.npbind_status.badge, 'Encrypted (Run Setup)')
+        self.assertEqual(res_enc.npbind_status.level, 'warn')
+
+        # 5. Streaming SHA-256 matches hashlib.sha256 with progress callbacks
+        prog_ticks = []
+        streamed_digest = pv_mod.compute_file_sha256_streaming(
+            patched_pkg, chunk_size=128, progress_cb=lambda c, t, m: prog_ticks.append((c, t, m)),
+        )
+        self.assertEqual(streamed_digest, hashlib.sha256(patched_pkg.read_bytes()).hexdigest())
+        self.assertGreaterEqual(len(prog_ticks), 2)
+
+        # 6. img_verify command construction & missing orbis-pub-cmd.exe handling
+        missing_root = self.tmp / 'no-packager-root'
+        missing_root.mkdir()
+        with self.assertRaisesRegex(RuntimeError, r'orbis-pub-cmd\.exe not found'):
+            pv_mod.run_pkg_integrity_verify(patched_pkg, packager_path=None, root=missing_root)
+
+        fake_packager = self.tmp / 'inputs/tools/orbis-pub-cmd.exe'
+        fake_packager.parent.mkdir(parents=True, exist_ok=True)
+        fake_packager.write_bytes(b'MZ')
+        verify_cmd = pv_mod.build_img_verify_command(fake_packager, patched_pkg)
+        self.assertEqual(
+            verify_cmd,
+            [str(fake_packager), 'img_verify', '--passcode', '0' * 32,
+             '--format_check', 'off', '--integrity_check', 'on', str(patched_pkg)],
+        )
+
+        # 7. UtilitiesTab UI integration: missing packager disables verify button, hashing & verify workers update UI
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance() or QApplication([])
+
+        util_no_pkg = UtilitiesTab({'last_packager': ''}, app_root=missing_root)
+        try:
+            util_no_pkg.load_pkg_for_inspection(patched_pkg)
+            deadline = time.monotonic() + 5.0
+            while util_no_pkg._inspect_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            self.assertEqual(util_no_pkg.meta_title_id.text(), 'CUSA02084')
+            self.assertEqual(util_no_pkg.meta_rb4dx_badge.text(), 'RB4DX Patched')
+            self.assertEqual(util_no_pkg.meta_npbind_badge.text(), 'Valid')
+            self.assertTrue(util_no_pkg.compute_sha_btn.isEnabled())
+            self.assertFalse(util_no_pkg.verify_pkg_btn.isEnabled())
+            self.assertFalse(util_no_pkg.inspector_byo_hint.isHidden())
+
+            # Compute SHA-256 in background worker & copy to clipboard
+            util_no_pkg.start_sha256_hash()
+            deadline = time.monotonic() + 5.0
+            while util_no_pkg._hash_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            self.assertEqual(util_no_pkg.computed_sha256, streamed_digest)
+            self.assertTrue(util_no_pkg.copy_sha_btn.isEnabled())
+            util_no_pkg._copy_sha256()
+            self.assertEqual(QApplication.clipboard().text(), streamed_digest)
+        finally:
+            util_no_pkg.close()
+
+        # With packager present, Verify PKG Integrity runs img_verify via _stream_subprocess and updates badge
+        util_with_pkg = UtilitiesTab({'last_packager': str(fake_packager)}, app_root=self.tmp)
+        try:
+            util_with_pkg.load_pkg_for_inspection(patched_pkg)
+            deadline = time.monotonic() + 5.0
+            while util_with_pkg._inspect_worker is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            app.processEvents()
+            self.assertTrue(util_with_pkg.verify_pkg_btn.isEnabled())
+            self.assertTrue(util_with_pkg.inspector_byo_hint.isHidden())
+
+            seen_cmds = []
+            def fake_verify_stream(args, **kwargs):
+                seen_cmds.append([str(a) for a in args])
+                return '[Debug] Verification succeeded.\n'
+
+            with patch.object(pv_mod, '_stream_subprocess', side_effect=fake_verify_stream):
+                util_with_pkg.start_pkg_verify()
+                deadline = time.monotonic() + 5.0
+                while util_with_pkg._verify_worker is not None and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.02)
+                app.processEvents()
+            self.assertEqual(len(seen_cmds), 1)
+            self.assertEqual(seen_cmds[0][1], 'img_verify')
+            self.assertIn('PASS', util_with_pkg.verify_status_badge.text())
+        finally:
+            util_with_pkg.close()
+            app.processEvents()
+
 
 if __name__ == '__main__':
     unittest.main()

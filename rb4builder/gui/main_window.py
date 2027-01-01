@@ -118,7 +118,7 @@ class MainWindow(QMainWindow):
         self.updater_tab = UpdaterTab(self.settings)
         self.merger_tab = GameMergerTab(self.settings)
         self.dlc_tab = DlcMergerTab(self.settings)
-        self.utilities_tab = UtilitiesTab(self.settings)
+        self.utilities_tab = UtilitiesTab(self.settings, app_root=self._app_root)
         self.tabs.addTab(self.updater_tab, 'RB4DX Updater')
         self.tabs.addTab(self.merger_tab, 'Game Merger')
         self.tabs.addTab(self.dlc_tab, 'DLC Merger')
@@ -158,6 +158,8 @@ class MainWindow(QMainWindow):
 
         self.utilities_tab.log_message.connect(self.log_drawer.append_log)
         self.utilities_tab.error_message.connect(self.log_drawer.append_error)
+        self.utilities_tab.progress_changed.connect(self.log_drawer.set_progress)
+        self.utilities_tab.busy_changed.connect(self._on_worker_busy_changed)
 
         self._restore_geometry()
 
@@ -197,11 +199,13 @@ class MainWindow(QMainWindow):
         self.settings['last_packager'] = installed_path
         self.updater_tab.packager_edit.setText(installed_path)
         self.byo_card.refresh_visibility(configured_path=installed_path)
+        self.utilities_tab.refresh_packager_availability()
         self.log_drawer.append_log(f'Imported BYO packager into tools folder: {installed_path}')
 
     def _on_tab_changed(self, index):
         if index == 3:
             self.utilities_tab.refresh_workspace()
+            self.utilities_tab.refresh_packager_availability()
 
     def _restore_geometry(self):
         encoded = self.settings.get('window_geometry') or ''

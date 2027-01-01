@@ -479,7 +479,8 @@ class CollapsibleSection(QWidget):
         self._expanded = bool(expanded)
         self.body.setVisible(self._expanded)
         arrow = '▾' if self._expanded else '▸'
-        self.toggle_btn.setText(f'{arrow} {self._title}')
+        safe_title = str(self._title).replace('&', '&&')
+        self.toggle_btn.setText(f'{arrow} {safe_title}')
 
     def toggle(self):
         self.set_expanded(not self._expanded)

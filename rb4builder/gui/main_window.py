@@ -164,6 +164,10 @@ class MainWindow(QMainWindow):
         )
         self.updater_tab.deluxe_source_changed.connect(self._on_updater_deluxe_changed)
         self.merger_tab.deluxe_source_changed.connect(self._on_merger_deluxe_changed)
+        self.updater_tab.console_ip_changed.connect(self.lan_tab.set_console_ip)
+        self.lan_tab.console_ip_changed.connect(self.updater_tab.set_console_ip)
+        self.updater_tab.settings_changed.connect(self.persist_settings)
+        self.updater_tab.jump_to_merger_requested.connect(lambda: self.tabs.setCurrentWidget(self.merger_tab))
 
         for tab in (self.updater_tab, self.merger_tab):
             tab.log_message.connect(self.log_drawer.append_log)
@@ -207,6 +211,7 @@ class MainWindow(QMainWindow):
 
         self._restore_geometry()
         self._sync_footer_readiness(force=True)
+        self.updater_tab.schedule_opt_in_launch_check()
 
     def _update_banner_pixmap(self):
         if self._banner_pixmap.isNull():
@@ -295,6 +300,7 @@ class MainWindow(QMainWindow):
     def _refresh_all_tabs_readiness(self):
         """Refresh readiness & action buttons across all tabs without requiring an app restart."""
         if (self.updater_tab._worker is None and self.updater_tab._download_worker is None
+                and self.updater_tab._sync_worker is None and self.updater_tab._sync_scan_worker is None
                 and self.merger_tab._worker is None and self.merger_tab._nightly_worker is None
                 and self.dlc_tab._build_worker is None and self.lan_tab._ftp_worker is None
                 and self.lan_tab._scan_worker is None):

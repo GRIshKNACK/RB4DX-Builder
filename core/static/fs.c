@@ -249,21 +249,50 @@ int dx_fs_init(void) {
     return 0;
 }
 
+static int format_bounded(char *dst, size_t dst_size, const char *prefix, const char *suffix) {
+    if (!dst || !dst_size || !prefix || !suffix) return -1;
+    int written = snprintf(dst, dst_size, "%s%s", prefix, suffix);
+    if (written < 0 || (size_t)written >= dst_size) return -1;
+    return 0;
+}
+
+int dx_app0_override(const char *path, char *out, size_t n) {
+    if (!path || !out || !n) return -1;
+    const char *rel = NULL;
+    if (!strncmp(path, "/app0/RB4DX/", 12)) rel = path + 12;
+    else if (!strncmp(path, "app0:/RB4DX/", 12)) rel = path + 12;
+    else return -1;
+    if (!*rel || rel[0] == '/') return -1;
+    char canonical[KEY_MAX];
+    if (dx_normalize(rel, canonical, sizeof(canonical)) < 0) return -1;
+    char candidate[512];
+    if (format_bounded(candidate, sizeof(candidate), "/data/RB4DX/override/", canonical) < 0) return -1;
+    if (!raw_exists(candidate)) return -1;
+    return format_bounded(out, n, "", candidate);
+}
+
 static int resolve_locked(const char *key, char *out, size_t n) {
     if (!index_valid || !current_index) return -1;
     int i = find(key);
     if (i >= 0 && current_index->entries[i].deleted) return -1;
-    char bundled[512], overlay[512];
-    snprintf(bundled, sizeof(bundled), "/app0/RB4DX/%s", key);
-    snprintf(overlay, sizeof(overlay), "/data/RB4DX/%s", key);
+    char bundled[512], override_path[512], overlay[512];
+    if (format_bounded(bundled, sizeof(bundled), "/app0/RB4DX/", key) < 0) return -1;
+    if (format_bounded(override_path, sizeof(override_path), "/data/RB4DX/override/", key) < 0) return -1;
+    if (format_bounded(overlay, sizeof(overlay), "/data/RB4DX/", key) < 0) return -1;
     int bundled_exists = raw_exists(bundled);
-    if ((i >= 0 || !bundled_exists) && raw_exists(overlay))
-        snprintf(out, n, "%s", overlay);
+    int override_exists = raw_exists(override_path);
+    const char *chosen = NULL;
+    if (i >= 0 && raw_exists(overlay))
+        chosen = overlay;
+    else if (override_exists)
+        chosen = override_path;
+    else if (!bundled_exists && raw_exists(overlay))
+        chosen = overlay;
     else if (bundled_exists)
-        snprintf(out, n, "%s", bundled);
+        chosen = bundled;
     else
         return -1;
-    return 0;
+    return format_bounded(out, n, "", chosen);
 }
 
 int dx_resolve(const char *key, char *out, size_t n) {
@@ -367,8 +396,12 @@ static int open_stream_fd(const char *path, int flags) {
 
 int dx_exists(const char *path) {
     const char *key = dx_key(path);
-    if (!key) return dx_owned(path) ? 0 : raw_exists(path);
     char actual[512];
+    if (!key) {
+        if (dx_owned(path)) return 0;
+        if (dx_app0_override(path, actual, sizeof(actual)) == 0) return 1;
+        return raw_exists(path);
+    }
     return dx_resolve(key, actual, sizeof(actual)) == 0;
 }
 
@@ -384,7 +417,12 @@ int open(const char *path, int flags, ...) {
     int writing = (flags & 3) != 0 || (flags & 0x600) != 0;
     if (!key) {
         if (dx_owned(path)) return -1;
-        if (!writing) return kopen(path, flags, mode);
+        if (!writing) {
+            char override_actual[512];
+            if (dx_app0_override(path, override_actual, sizeof(override_actual)) == 0)
+                return kopen(override_actual, flags, mode);
+            return kopen(path, flags, mode);
+        }
         if ((flags & 0x800) && raw_exists(path)) return -1;
         if (!(flags & 0x200) && !raw_exists(path)) return -1;
         return open_stream_fd(path, flags);

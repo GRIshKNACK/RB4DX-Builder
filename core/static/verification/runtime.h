@@ -53,5 +53,6 @@ const char *dx_key(const char *);
 int dx_owned(const char *);
 int dx_normalize(const char *,char *,size_t);
 int dx_resolve(const char *,char *,size_t);
+int dx_app0_override(const char *,char *,size_t);
 int dx_parent_dirs(const char *);
 int dx_copy_raw(const char *,const char *,int);

@@ -225,6 +225,40 @@ __declspec(dllexport) int fs_test_run_all(const FsHostOps *ops) {
     CHECK(open("/data/RB4DX/ps4/../../../../normal.bin", 0x601, 0666) < 0, 54);
     CHECK(expect_file("/normal.bin", "normal") == 0, 55);
     CHECK(open("/data/RB4DX/ps4/../.index-a", 0x601, 0666) < 0, 56);
+
+    // Test /data/RB4DX/override/ precedence over /app0/RB4DX/, fallback when absent,
+    // and preservation of /data/RB4DX/ user settings and customization files.
+    CHECK(put_file("/app0/RB4DX/ps4/dx/asset.dta", "BUNDLED_ASSET") == 0, 57);
+    CHECK(put_file("/app0/RB4DX/ps4/dx/fallback.dta", "BUNDLED_FALLBACK") == 0, 58);
+    CHECK(put_file("/data/RB4DX/override/ps4/dx/asset.dta", "OVERRIDE_ASSET") == 0, 59);
+    CHECK(put_file("/data/RB4DX/override/ps4/dx/new_nightly.dta", "NEW_NIGHTLY") == 0, 60);
+    CHECK(put_file("/data/RB4DX/dx_settings.dta", "USER_SETTINGS") == 0, 61);
+    CHECK(cold_boot() == 0, 62);
+    CHECK(expect_file("/app0/RB4DX/ps4/dx/asset.dta", "OVERRIDE_ASSET") == 0, 63);
+    CHECK(expect_file("/data/RB4DX/ps4/dx/asset.dta", "OVERRIDE_ASSET") == 0, 64);
+    CHECK(expect_file("/data/GoldHEN/RB4DX/ps4/dx/asset.dta", "OVERRIDE_ASSET") == 0, 65);
+    CHECK(expect_file("/app0/RB4DX/ps4/dx/fallback.dta", "BUNDLED_FALLBACK") == 0, 66);
+    CHECK(expect_file("/data/RB4DX/ps4/dx/fallback.dta", "BUNDLED_FALLBACK") == 0, 67);
+    CHECK(dx_exists("/app0/RB4DX/ps4/dx/new_nightly.dta"), 68);
+    CHECK(expect_file("/app0/RB4DX/ps4/dx/new_nightly.dta", "NEW_NIGHTLY") == 0, 69);
+    CHECK(expect_file("/data/RB4DX/ps4/dx/new_nightly.dta", "NEW_NIGHTLY") == 0, 70);
+    CHECK(expect_file("/data/RB4DX/dx_settings.dta", "USER_SETTINGS") == 0, 71);
+    {
+        char ov_buf[512];
+        CHECK(dx_app0_override("app0:/RB4DX/ps4/dx/asset.dta", ov_buf, sizeof(ov_buf)) == 0, 72);
+        CHECK(strcmp(ov_buf, "/data/RB4DX/override/ps4/dx/asset.dta") == 0, 73);
+        CHECK(dx_app0_override("/app0/RB4DX/ps4/dx/fallback.dta", ov_buf, sizeof(ov_buf)) < 0, 74);
+        CHECK(dx_app0_override("/app0/RB4DX/../../normal.bin", ov_buf, sizeof(ov_buf)) < 0, 75);
+        CHECK(dx_app0_override("/app0/RB4DX/ps4/dx/asset.dta", ov_buf, 8) < 0, 76);
+    }
+    // User COW write to an overridden key commits into /data/RB4DX/ without mutating /data/RB4DX/override/.
+    fd = open("/data/RB4DX/dx_settings.dta", 0x601, 0666);
+    CHECK(fd >= STREAM_FD_BASE, 77);
+    CHECK(write(fd, "USER_SAVED", 10) == 10, 78);
+    CHECK(close(fd) == 0, 79);
+    CHECK(cold_boot() == 0, 80);
+    CHECK(expect_file("/data/RB4DX/dx_settings.dta", "USER_SAVED") == 0, 81);
+    CHECK(expect_file("/app0/RB4DX/ps4/dx/asset.dta", "OVERRIDE_ASSET") == 0, 82);
     return 0;
 }
 #else
@@ -448,7 +482,35 @@ int main(int argc, char **argv){
     assert(open("/data/RB4DX/ps4/../../../../normal.bin",0x601,0666)<0);
     expect("/normal.bin","normal");
     assert(open("/data/RB4DX/ps4/../.index-a",0x601,0666)<0);
-    puts("PASS: bundled reads, legacy paths, safe normalization, COW, persistence, interrupted index writes, checksum recovery, tombstones, rename, handle separation, normal file behavior.");
+    put("/app0/RB4DX/ps4/dx/asset.dta","BUNDLED_ASSET");
+    put("/app0/RB4DX/ps4/dx/fallback.dta","BUNDLED_FALLBACK");
+    put("/data/RB4DX/override/ps4/dx/asset.dta","OVERRIDE_ASSET");
+    put("/data/RB4DX/override/ps4/dx/new_nightly.dta","NEW_NIGHTLY");
+    put("/data/RB4DX/dx_settings.dta","USER_SETTINGS");
+    cold_boot();
+    expect("/app0/RB4DX/ps4/dx/asset.dta","OVERRIDE_ASSET");
+    expect("/data/RB4DX/ps4/dx/asset.dta","OVERRIDE_ASSET");
+    expect("/data/GoldHEN/RB4DX/ps4/dx/asset.dta","OVERRIDE_ASSET");
+    expect("/app0/RB4DX/ps4/dx/fallback.dta","BUNDLED_FALLBACK");
+    expect("/data/RB4DX/ps4/dx/fallback.dta","BUNDLED_FALLBACK");
+    assert(dx_exists("/app0/RB4DX/ps4/dx/new_nightly.dta"));
+    expect("/app0/RB4DX/ps4/dx/new_nightly.dta","NEW_NIGHTLY");
+    expect("/data/RB4DX/ps4/dx/new_nightly.dta","NEW_NIGHTLY");
+    expect("/data/RB4DX/dx_settings.dta","USER_SETTINGS");
+    {
+        char ov_buf[512];
+        assert(dx_app0_override("app0:/RB4DX/ps4/dx/asset.dta",ov_buf,sizeof(ov_buf))==0);
+        assert(!strcmp(ov_buf,"/data/RB4DX/override/ps4/dx/asset.dta"));
+        assert(dx_app0_override("/app0/RB4DX/ps4/dx/fallback.dta",ov_buf,sizeof(ov_buf))<0);
+        assert(dx_app0_override("/app0/RB4DX/../../normal.bin",ov_buf,sizeof(ov_buf))<0);
+        assert(dx_app0_override("/app0/RB4DX/ps4/dx/asset.dta",ov_buf,8)<0);
+    }
+    fd=open("/data/RB4DX/dx_settings.dta",0x601,0666);assert(fd>=STREAM_FD_BASE);
+    assert(write(fd,"USER_SAVED",10)==10);assert(!close(fd));
+    cold_boot();
+    expect("/data/RB4DX/dx_settings.dta","USER_SAVED");
+    expect("/app0/RB4DX/ps4/dx/asset.dta","OVERRIDE_ASSET");
+    puts("PASS: bundled reads, /data/RB4DX/override/ precedence & fallback, legacy paths, safe normalization, COW, persistence, interrupted index writes, checksum recovery, tombstones, rename, handle separation, normal file behavior.");
     printf("Isolated fixture: %s\n",root);
     return 0;
 }

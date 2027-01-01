@@ -20,7 +20,7 @@ def read_app_version(repo_root: Path = REPO_ROOT) -> str:
         m = re.search(r"GUI_VERSION\s*=\s*['\"]([^'\"]+)['\"]", init_file.read_text(encoding='utf-8'))
         if m:
             return m.group(1).strip().lstrip('vV')
-    return '0.5.0'
+    return '0.6.0'
 
 
 def parse_version_tuple(version_str: str) -> tuple[int, int, int, int]:

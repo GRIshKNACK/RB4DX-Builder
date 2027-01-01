@@ -135,15 +135,15 @@ class PortableModeIsolationTests(unittest.TestCase):
         self.assertIn("'rb4builder.gui.lan_sender'", spec_text)
         self.assertIn("'rb4builder.gui.tab_lan'", spec_text)
 
-        # Version 0.5.0 consistency everywhere
-        self.assertEqual(GUI_VERSION, '0.5.0')
-        self.assertIn('#define AppVersion "0.5.0"', iss_text)
-        self.assertIn("$appVersion = '0.5.0'", workflow_text)
+        # Version 0.6.0 consistency everywhere
+        self.assertEqual(GUI_VERSION, '0.6.0')
+        self.assertIn('#define AppVersion "0.6.0"', iss_text)
+        self.assertIn("$appVersion = '0.6.0'", workflow_text)
         vi_spec = importlib.util.spec_from_file_location('packaging_version_info_check', REPO_ROOT / 'packaging/version_info.py')
         vi_mod = importlib.util.module_from_spec(vi_spec)
         vi_spec.loader.exec_module(vi_mod)
         with patch.dict(os.environ, {'APP_VERSION': ''}):
-            self.assertEqual(vi_mod.read_app_version(REPO_ROOT), '0.5.0')
+            self.assertEqual(vi_mod.read_app_version(REPO_ROOT), '0.6.0')
 
 
 class LanHttpServerAndRpiTests(unittest.TestCase):

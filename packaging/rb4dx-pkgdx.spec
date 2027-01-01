@@ -75,6 +75,7 @@ _explicit_hiddenimports = [
     'rb4builder.gui.pkg_verifier',
     'rb4builder.gui.preflight',
     'rb4builder.gui.rb4dx_nightly',
+    'rb4builder.gui.rb4dx_sync',
     'rb4builder.gui.settings',
     'rb4builder.gui.tab_dlc',
     'rb4builder.gui.tab_lan',

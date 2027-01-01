@@ -56,21 +56,27 @@ void *dx_game_file(const char *path,int mode) {
     if(!path)return original_NewFile(path,mode);
     const char *key=dx_key(path);int managed=key!=NULL;
     if(!key && dx_owned(path))return NULL;
+    char actual[512],gamepath[528];
+    if(!key && mode<=2 && dx_app0_override(path,actual,sizeof(actual))==0){
+        int gn=snprintf(gamepath,sizeof(gamepath),"data:%s",actual+5);
+        if(gn>0 && (size_t)gn<sizeof(gamepath))return original_NewFile(gamepath,mode==2?2:1);
+    }
     char prefixed[512];
     if(!key && path[0]!='/' && !strchr(path,':')){
         int n=snprintf(prefixed,sizeof(prefixed),"/data/RB4DX/%s",path);
         if(n>0 && n<(int)sizeof(prefixed))key=dx_key(prefixed);
     }
     if(!key)return original_NewFile(path,mode);
-    char actual[512],gamepath[528];
     if(mode<=2){
         if(dx_resolve(key,actual,sizeof(actual))<0)return managed ? NULL : original_NewFile(path,mode);
         const char *drive=!strncmp(actual,"/app0/",6)?"app0:":"data:";
-        snprintf(gamepath,sizeof(gamepath),"%s%s",drive,actual+5);
+        int gn=snprintf(gamepath,sizeof(gamepath),"%s%s",drive,actual+5);
+        if(gn<=0 || (size_t)gn>=sizeof(gamepath))return NULL;
         return original_NewFile(gamepath,mode==2?2:1);
     }
     if(!managed)return original_NewFile(path,mode);
     if(dx_write_path(key,actual,sizeof(actual),mode==4 || mode==5)<0)return NULL;
-    snprintf(gamepath,sizeof(gamepath),"data:%s",actual+5);
+    int gn=snprintf(gamepath,sizeof(gamepath),"data:%s",actual+5);
+    if(gn<=0 || (size_t)gn>=sizeof(gamepath))return NULL;
     return original_NewFile(gamepath,mode);
 }

@@ -191,8 +191,16 @@ def make_build_report(identity, evidence, selection, tool_versions, source_hashe
                       prof=None, lock_sha256=None):
     prof = prof if prof is not None else profile()
     package_mode = evidence.get('package_mode', verification.get('package_mode', 'patch'))
-    report = {'builder_version': '0.2.0', 'id': identity, 'package_mode': package_mode, 'inputs': evidence,
+    bundled_prx = (
+        (selection.get('bundled_plugin_sha256') if isinstance(selection, dict) else None)
+        or (evidence.get('deluxe', {}).get('bundled_plugin_sha256') if isinstance(evidence, dict) else None)
+        or []
+    )
+    plugin_prx_sha = bundled_prx[0] if isinstance(bundled_prx, list) and bundled_prx else prof.get('plugin_prx_sha256', '')
+    report = {'builder_version': '0.6.0', 'id': identity, 'package_mode': package_mode, 'inputs': evidence,
               'deluxe': selection, 'compiled_plugin_commit': prof['plugin_commit'],
+              'supports_data_override': True,
+              'rb4dx_plugin_prx_sha256': plugin_prx_sha,
               'dependency_lock_sha256': lock_sha256 if lock_sha256 is not None else sha256(LOCK),
               'tools': tool_versions,
               'source_file_sha256': source_hashes, 'executable': compiled,

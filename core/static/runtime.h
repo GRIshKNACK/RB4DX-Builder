@@ -43,6 +43,7 @@ int GameFflush(KFile *);
 int dx_vars_init(void);
 int dx_fs_init(void);
 int dx_resolve(const char *, char *, size_t);
+int dx_app0_override(const char *, char *, size_t);
 int dx_write_path(const char *, char *, size_t, int);
 const char *dx_key(const char *);
 int dx_owned(const char *);

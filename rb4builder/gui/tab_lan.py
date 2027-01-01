@@ -59,6 +59,7 @@ class LanSenderTab(QWidget):
     readiness_changed = Signal()
     busy_changed = Signal(bool)
     settings_changed = Signal()
+    console_ip_changed = Signal(str)
 
     def __init__(
         self,
@@ -577,7 +578,20 @@ class LanSenderTab(QWidget):
         self.settings_changed.emit()
 
     def _on_target_changed(self):
+        self.console_ip_changed.emit(self.console_ip_edit.text().strip())
         self.refresh_readiness()
+
+    def set_console_ip(self, ip: str, *, ftp_port: int | None = None):
+        """Sync Console IP (and optional FTP port) from another tab without signal loops."""
+        cleaned = str(ip or '').strip()
+        if cleaned != self.console_ip_edit.text().strip():
+            self.console_ip_edit.blockSignals(True)
+            self.console_ip_edit.setText(cleaned)
+            self.console_ip_edit.blockSignals(False)
+            self._auto_refresh_lan_ip_if_allowed(cleaned)
+        if ftp_port is not None and int(ftp_port) != int(self.ftp_port_spin.value()):
+            self.ftp_port_spin.setValue(int(ftp_port))
+        self.refresh_readiness(emit_readiness=False)
 
     def _on_lan_ip_edited_by_user(self, _text):
         self._lan_ip_user_overridden = True

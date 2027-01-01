@@ -304,9 +304,9 @@ def _execute_fs_dll(dll_path, fixture_dir):
     if rc != 0:
         raise RuntimeError(f'Native fs.c verification failed at check #{rc}')
     return (
-        'PASS: bundled reads, legacy paths, safe normalization, COW, persistence, '
-        'interrupted index writes, checksum recovery, tombstones, rename, handle separation, '
-        f'normal file behavior.\nIsolated fixture: {root_path}\n'
+        'PASS: bundled reads, /data/RB4DX/override/ precedence & fallback, legacy paths, '
+        'safe normalization, COW, persistence, interrupted index writes, checksum recovery, '
+        f'tombstones, rename, handle separation, normal file behavior.\nIsolated fixture: {root_path}\n'
     )
 
 

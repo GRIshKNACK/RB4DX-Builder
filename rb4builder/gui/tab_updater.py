@@ -1,10 +1,11 @@
 """Tab 1 — Clean 1-PKG RB4DX Updater workflow (Stock Merged or Already-Patched RB4DX PKG)."""
 from pathlib import Path
 import os
-from PySide6.QtCore import Signal
+import threading
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 from ..common import ROOT
 from .byo import check_toolchain_cache_readiness, is_packager_installed
@@ -13,17 +14,24 @@ from .inspector import (
     format_pkg_summary, inspect_pkg_file, pinned_plugin_commit,
     resolve_profile_for_pkgs,
 )
-from .lan_sender import find_newest_pkg_in_path
+from .lan_sender import (
+    DEFAULT_FTP_PORT, discover_consoles_on_lan, find_newest_pkg_in_path,
+    format_discovered_console, format_eta,
+)
 from .preflight import (
     check_workspace_disk_space, confirm_disk_space_or_warn, estimate_rb4dx_update_required_bytes,
 )
 from .rb4dx_nightly import download_nightly_rb4dx_to_inputs
+from .rb4dx_sync import (
+    check_download_and_sync_to_console, check_nightly_update_status,
+)
 from .universal import get_compiled_eboot_cache, run_rb4dx_updater_task
 from .updater import (
     check_github_updates, download_nightly_asset, load_nightly_cache_meta,
 )
 from .widgets import (
-    CollapsibleSection, CompatibilityBadge, DropZoneFrame, WorkerThread, show_error_dialog,
+    CollapsibleSection, CompatibilityBadge, DropZoneFrame, WorkerThread,
+    format_byte_size, show_error_dialog,
 )
 
 
@@ -36,16 +44,35 @@ class UpdaterTab(QWidget):
     task_state_changed = Signal(str, str)
     readiness_changed = Signal()
     busy_changed = Signal(bool)
+    settings_changed = Signal()
     deluxe_source_changed = Signal(str, str)  # (path, nightly_badge_text)
+    console_ip_changed = Signal(str)
+    jump_to_merger_requested = Signal()
     build_pkg_created = Signal(str)
     send_to_lan_requested = Signal(str)
 
-    def __init__(self, settings, *, app_root=None, nightly_downloader=None, readiness_provider=None, parent=None):
+    def __init__(
+        self,
+        settings,
+        *,
+        app_root=None,
+        nightly_downloader=None,
+        readiness_provider=None,
+        sync_runner=None,
+        lan_scanner=None,
+        nightly_status_checker=None,
+        confirm_close_cb=None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.settings = settings
         self._app_root = Path(app_root) if app_root is not None else None
         self._nightly_downloader = nightly_downloader
         self._readiness_provider = readiness_provider
+        self._sync_runner = sync_runner
+        self._lan_scanner = lan_scanner
+        self._nightly_status_checker = nightly_status_checker
+        self._confirm_close_cb = confirm_close_cb
         self.pkg_info = None
         self.deluxe_path = None
         self.latest_ps4_asset = None
@@ -56,6 +83,11 @@ class UpdaterTab(QWidget):
         self._worker = None
         self._update_worker = None
         self._download_worker = None
+        self._sync_worker = None
+        self._sync_scan_worker = None
+        self._sync_scan_cancel = None
+        self._launch_check_worker = None
+        self._last_sync_result = None
 
         self._build_ui()
         self._restore_saved_inputs()
@@ -64,7 +96,19 @@ class UpdaterTab(QWidget):
         return self._app_root if self._app_root is not None else ROOT
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.NoFrame)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.scroll_area.setStyleSheet('QScrollArea { background: transparent; border: none; }')
+        container = QWidget()
+        container.setStyleSheet('background: transparent;')
+        layout = QVBoxLayout(container)
         layout.setContentsMargins(16, 14, 16, 12)
         layout.setSpacing(12)
 
@@ -268,7 +312,124 @@ class UpdaterTab(QWidget):
         self.eboot_cache_label.setStyleSheet('color: #94a3b8; font-size: 11px;')
         adv.addWidget(self.eboot_cache_label)
         layout.addWidget(self.advanced_section)
+
+        # Section 5: Compact Live Console Sync (No Re-Merge) Card
+        sync_card = QFrame()
+        sync_card.setObjectName('Card')
+        sync_layout = QVBoxLayout(sync_card)
+        sync_layout.setContentsMargins(12, 10, 12, 10)
+        sync_layout.setSpacing(8)
+
+        sync_hdr = QHBoxLayout()
+        sync_hdr.setSpacing(8)
+        sync_title = QLabel('Live Console Sync (No Re-Merge)')
+        sync_title.setStyleSheet('font-weight: 700; color: #f8fafc;')
+        self.sync_status_badge = CompatibilityBadge('Not synced yet')
+        sync_hdr.addWidget(sync_title)
+        sync_hdr.addSpacing(6)
+        sync_hdr.addWidget(self.sync_status_badge)
+        sync_hdr.addStretch()
+        sync_layout.addLayout(sync_hdr)
+
+        sync_desc = QLabel(
+            'Push changed RB4DX Nightly assets directly to your PS4/PS5 over FTP '
+            '(Standalone /data/RB4DX/override/ or GoldHEN/nexHEN plugin mode) without re-merging.'
+        )
+        sync_desc.setStyleSheet('color: #94a3b8; font-size: 11px;')
+        sync_desc.setWordWrap(True)
+        sync_layout.addWidget(sync_desc)
+
+        sync_row = QHBoxLayout()
+        sync_row.setSpacing(8)
+        ip_lbl = QLabel('Console IP:')
+        ip_lbl.setStyleSheet('color: #94a3b8; font-size: 12px; font-weight: 600;')
+        saved_ip = str(self.settings.get('lan_console_ip') or self.settings.get('ps5_ip') or '').strip()
+        self.sync_ip_edit = QLineEdit(saved_ip)
+        self.sync_ip_edit.setPlaceholderText('e.g. 192.168.1.50 (synced with LAN Sender)')
+        self.sync_ip_edit.textChanged.connect(self._on_sync_ip_changed)
+        self.sync_scan_btn = QPushButton('Scan LAN')
+        self.sync_scan_btn.setToolTip('On-demand scan for PS4 / PS5 consoles on your local LAN')
+        self.sync_scan_btn.clicked.connect(self._on_sync_scan_clicked)
+        self.sync_btn = QPushButton('Check && Sync to Console')
+        self.sync_btn.setObjectName('PrimaryButton')
+        self.sync_btn.setToolTip('Check GitHub for newer RB4DX Nightly and FTP-sync only changed assets')
+        self.sync_btn.clicked.connect(self.start_console_sync)
+        self.sync_cancel_btn = QPushButton('Cancel')
+        self.sync_cancel_btn.setObjectName('DangerButton')
+        self.sync_cancel_btn.setEnabled(False)
+        self.sync_cancel_btn.clicked.connect(self._cancel_sync)
+        sync_row.addWidget(ip_lbl)
+        sync_row.addWidget(self.sync_ip_edit, 1)
+        sync_row.addWidget(self.sync_scan_btn)
+        sync_row.addWidget(self.sync_btn)
+        sync_row.addWidget(self.sync_cancel_btn)
+        sync_layout.addLayout(sync_row)
+
+        # Inline advisory / update banner (hidden unless update detected or PRX binary changed)
+        self.sync_advisory_frame = QFrame()
+        self.sync_advisory_frame.setStyleSheet(
+            'QFrame { background-color: #451a03; border: 1px solid #f59e0b; border-radius: 6px; }'
+        )
+        adv_banner_row = QHBoxLayout(self.sync_advisory_frame)
+        adv_banner_row.setContentsMargins(10, 6, 10, 6)
+        adv_banner_row.setSpacing(8)
+        self.sync_advisory_label = QLabel('')
+        self.sync_advisory_label.setStyleSheet('color: #fcd34d; font-size: 12px; border: none; background: transparent;')
+        self.sync_advisory_label.setWordWrap(True)
+        self.jump_to_merger_btn = QPushButton('Open Game Merger')
+        self.jump_to_merger_btn.setVisible(False)
+        self.jump_to_merger_btn.clicked.connect(self.jump_to_merger_requested.emit)
+        adv_banner_row.addWidget(self.sync_advisory_label, 1)
+        adv_banner_row.addWidget(self.jump_to_merger_btn)
+        self.sync_advisory_frame.setVisible(False)
+        sync_layout.addWidget(self.sync_advisory_frame)
+
+        # Collapsed Advanced Sync Options drawer
+        self.sync_advanced_section = CollapsibleSection('Advanced Sync Options', collapsed=True)
+        sadv = self.sync_advanced_section.body_layout
+
+        smode_row = QHBoxLayout()
+        smode_row.setSpacing(8)
+        smode_lbl = QLabel('Sync Mode:')
+        smode_lbl.setStyleSheet('color: #94a3b8; font-size: 12px; font-weight: 600;')
+        self.sync_mode_combo = QComboBox()
+        self.sync_mode_combo.addItem('Auto (Detect Console Layout)', 'auto')
+        self.sync_mode_combo.addItem('Standalone Override (/data/RB4DX/override/)', 'standalone_override')
+        self.sync_mode_combo.addItem('HEN Plugin (/data/GoldHEN/RB4DX/)', 'hen_plugin')
+        saved_sync_mode = str(self.settings.get('rb4dx_sync_mode') or 'auto').strip().lower()
+        sm_idx = self.sync_mode_combo.findData(saved_sync_mode)
+        if sm_idx >= 0:
+            self.sync_mode_combo.setCurrentIndex(sm_idx)
+        self.sync_mode_combo.currentIndexChanged.connect(self._on_sync_option_changed)
+        smode_row.addWidget(smode_lbl)
+        smode_row.addWidget(self.sync_mode_combo, 1)
+        sadv.addLayout(smode_row)
+
+        self.auto_check_nightly_cb = QCheckBox('Check for RB4DX Nightly updates on launch (opt-in)')
+        self.auto_check_nightly_cb.setChecked(bool(self.settings.get('rb4dx_auto_check_nightly', False)))
+        self.auto_check_nightly_cb.toggled.connect(self._on_sync_option_changed)
+        sadv.addWidget(self.auto_check_nightly_cb)
+
+        sflags_row = QHBoxLayout()
+        sflags_row.setSpacing(14)
+        self.force_full_sync_cb = QCheckBox('Force full asset resync')
+        self.force_full_sync_cb.setChecked(False)
+        self.force_full_sync_cb.toggled.connect(self._update_sync_advanced_badge)
+        self.remove_obsolete_sync_cb = QCheckBox('Remove obsolete synced files')
+        self.remove_obsolete_sync_cb.setChecked(False)
+        self.remove_obsolete_sync_cb.toggled.connect(self._update_sync_advanced_badge)
+        sflags_row.addWidget(self.force_full_sync_cb)
+        sflags_row.addWidget(self.remove_obsolete_sync_cb)
+        sflags_row.addStretch()
+        sadv.addLayout(sflags_row)
+
+        sync_layout.addWidget(self.sync_advanced_section)
+        layout.addWidget(sync_card)
         layout.addStretch()
+
+        self.scroll_area.setWidget(container)
+        outer.addWidget(self.scroll_area)
+        self._refresh_sync_badge()
 
     def _restore_saved_inputs(self):
         base = self._effective_root()
@@ -344,6 +505,10 @@ class UpdaterTab(QWidget):
             'allow_sfo_mismatch': self.allow_sfo_mismatch_cb.isChecked(),
             'keep_redundant_files': self.keep_redundant_files_cb.isChecked(),
             'advanced_open': self.advanced_section.is_expanded(),
+            'rb4dx_auto_check_nightly': self.auto_check_nightly_cb.isChecked(),
+            'rb4dx_sync_mode': str(self.sync_mode_combo.currentData() or 'auto'),
+            'rb4dx_last_synced_tag': str(self.settings.get('rb4dx_last_synced_tag') or ''),
+            'rb4dx_last_synced_published_at': str(self.settings.get('rb4dx_last_synced_published_at') or ''),
         }
 
     def _set_pkg(self, path, silent=False):
@@ -432,11 +597,21 @@ class UpdaterTab(QWidget):
         else:
             self.plugin_warn_label.setVisible(False)
 
-        busy = self._worker is not None or self._download_worker is not None
+        busy = (
+            self._worker is not None
+            or self._download_worker is not None
+            or self._sync_worker is not None
+        )
+        scan_busy = self._sync_scan_worker is not None
         self.get_nightly_btn.setEnabled(not busy)
         self.browse_dx_zip_btn.setEnabled(not busy)
         self.browse_dx_dir_btn.setEnabled(not busy)
         self.build_btn.setEnabled(can_build and not busy)
+        self.sync_btn.setEnabled(not busy and not scan_busy)
+        self.sync_scan_btn.setText('Cancel Scan' if scan_busy else 'Scan LAN')
+        self.sync_scan_btn.setEnabled(not busy)
+        self.sync_cancel_btn.setEnabled(self._sync_worker is not None)
+        self._update_sync_advanced_badge()
         if emit_readiness:
             self.readiness_changed.emit()
 
@@ -759,3 +934,308 @@ class UpdaterTab(QWidget):
     def _open_output(self):
         if self.last_output_dir and self.last_output_dir.exists():
             os.startfile(str(self.last_output_dir))
+
+    # --- Live Console Sync (FTP Delta) & Opt-In Launch Update Check ---
+
+    def _refresh_sync_badge(self):
+        pub = str(self.settings.get('rb4dx_last_synced_published_at') or '').strip()
+        tag = str(self.settings.get('rb4dx_last_synced_tag') or '').strip()
+        if pub and len(pub) >= 10:
+            self.sync_status_badge.set_state('ok', f'Synced: {pub[:10]}', f'Last synced release: {tag or pub}')
+        elif tag:
+            self.sync_status_badge.set_state('ok', f'Synced: {tag}', f'Last synced release: {tag}')
+        else:
+            self.sync_status_badge.set_state('idle', 'Not synced yet', 'No console delta sync recorded yet.')
+
+    def _update_sync_advanced_badge(self):
+        if not hasattr(self, 'sync_advanced_section'):
+            return
+        mode = str(self.sync_mode_combo.currentData() or 'auto')
+        parts = []
+        if mode == 'standalone_override':
+            parts.append('Override')
+        elif mode == 'hen_plugin':
+            parts.append('HEN Plugin')
+        if self.auto_check_nightly_cb.isChecked():
+            parts.append('Auto-Check')
+        if self.force_full_sync_cb.isChecked() or self.remove_obsolete_sync_cb.isChecked():
+            parts.append('Custom')
+        self.sync_advanced_section.set_badge(' · '.join(parts))
+
+    def _on_sync_option_changed(self):
+        self._update_sync_advanced_badge()
+        self.settings['rb4dx_sync_mode'] = str(self.sync_mode_combo.currentData() or 'auto')
+        self.settings['rb4dx_auto_check_nightly'] = self.auto_check_nightly_cb.isChecked()
+        self.settings_changed.emit()
+
+    def _on_sync_ip_changed(self, text):
+        cleaned = str(text or '').strip()
+        self.settings['lan_console_ip'] = cleaned
+        self.console_ip_changed.emit(cleaned)
+
+    def set_console_ip(self, ip: str):
+        """Sync Console IP from LAN Sender tab without signal loops."""
+        cleaned = str(ip or '').strip()
+        if cleaned != self.sync_ip_edit.text().strip():
+            self.sync_ip_edit.blockSignals(True)
+            self.sync_ip_edit.setText(cleaned)
+            self.sync_ip_edit.blockSignals(False)
+            self.settings['lan_console_ip'] = cleaned
+
+    def schedule_opt_in_launch_check(self):
+        """Strictly opt-in: only runs a background Nightly check if rb4dx_auto_check_nightly is True."""
+        if not bool(self.settings.get('rb4dx_auto_check_nightly', False)):
+            return
+        QTimer.singleShot(400, self.run_background_nightly_check)
+
+    def run_background_nightly_check(self):
+        """Non-blocking check for a newer RB4DX Nightly (never auto-downloads or uploads)."""
+        if self._launch_check_worker is not None:
+            return
+        last_tag = str(self.settings.get('rb4dx_last_synced_tag') or '')
+        last_pub = str(self.settings.get('rb4dx_last_synced_published_at') or '')
+        checker = self._nightly_status_checker
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            if checker is not None:
+                return checker(last_tag, last_pub)
+            return check_nightly_update_status(last_tag, last_pub)
+
+        self._launch_check_worker = WorkerThread(_task)
+        self._launch_check_worker.succeeded.connect(self._on_background_nightly_checked)
+        self._launch_check_worker.failed.connect(self._on_background_nightly_failed)
+        self._launch_check_worker.finished.connect(self._clear_launch_check_worker)
+        self._launch_check_worker.start()
+
+    def _clear_launch_check_worker(self):
+        self._launch_check_worker = None
+
+    def _on_background_nightly_checked(self, status):
+        if status and getattr(status, 'update_available', False):
+            date_part = (
+                status.latest_published_at[:10]
+                if len(getattr(status, 'latest_published_at', '') or '') >= 10
+                else (getattr(status, 'latest_tag', '') or 'latest')
+            )
+            self.sync_status_badge.set_state('warn', f'Update Available ({date_part})', status.summary)
+            self.sync_advisory_label.setText(
+                f'{status.summary} — click "Check & Sync to Console" to push only changed files.'
+            )
+            self.jump_to_merger_btn.setVisible(False)
+            self.sync_advisory_frame.setVisible(True)
+            self.log_message.emit(f'[Sync] {status.summary}')
+        else:
+            self._refresh_sync_badge()
+
+    def _on_background_nightly_failed(self, _err):
+        # Silent on startup so offline/rate-limit errors never disrupt launch.
+        pass
+
+    def _on_sync_scan_clicked(self):
+        if self._sync_scan_worker is not None:
+            if self._sync_scan_cancel is not None:
+                self._sync_scan_cancel.set()
+            self._sync_scan_worker.request_cancel()
+            self.sync_scan_btn.setEnabled(False)
+            return
+        if self._sync_worker is not None or self._worker is not None:
+            return
+        self._sync_scan_cancel = threading.Event()
+        cancel_ev = self._sync_scan_cancel
+        scanner = self._lan_scanner
+        self.busy_changed.emit(True)
+        self.status_message.emit('Scanning local LAN for PS4 / PS5 consoles...')
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            if scanner is not None:
+                return scanner(cancel_event=cancel_ev, log_cb=log_cb, progress_cb=progress_cb)
+            return discover_consoles_on_lan(
+                subnet_fallback=True, cancel_event=cancel_ev, log_cb=log_cb, progress_cb=progress_cb
+            )
+
+        self._sync_scan_worker = WorkerThread(_task)
+        self._sync_scan_worker.log_line.connect(self.log_message.emit)
+        self._sync_scan_worker.progress.connect(self.progress_changed.emit)
+        self._sync_scan_worker.succeeded.connect(self._on_sync_scan_done)
+        self._sync_scan_worker.failed.connect(self._on_sync_scan_failed)
+        self._sync_scan_worker.finished.connect(self._clear_sync_scan_worker)
+        self._refresh_state(emit_readiness=False)
+        self._sync_scan_worker.start()
+
+    def _on_sync_scan_done(self, consoles):
+        found = list(consoles or [])
+        if not found:
+            self.status_message.emit('No consoles found on LAN — enable GoldHEN/etaHEN FTP or enter IP.')
+            self.task_state_changed.emit('completed', 'Ready')
+            return
+        chosen = next((c for c in found if getattr(c, 'has_active_service', False)), found[0])
+        self.sync_ip_edit.setText(chosen.ip)
+        if getattr(chosen, 'preferred_ftp_port', None) is not None:
+            self.settings['lan_ftp_port'] = int(chosen.preferred_ftp_port)
+        self.settings_changed.emit()
+        self.status_message.emit(f'Found {format_discovered_console(chosen)}')
+        self.task_state_changed.emit('completed', 'Ready')
+
+    def _on_sync_scan_failed(self, err):
+        if 'cancel' in str(err).lower():
+            self.status_message.emit('LAN scan canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
+            return
+        self.error_message.emit(f'[Sync] LAN scan failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
+
+    def _clear_sync_scan_worker(self):
+        self._sync_scan_worker = None
+        self._sync_scan_cancel = None
+        self.busy_changed.emit(False)
+        self._refresh_state(emit_readiness=False)
+
+    def _confirm_close_game_before_sync(self, console_ip: str) -> bool:
+        if self._confirm_close_cb is not None:
+            return bool(self._confirm_close_cb(console_ip))
+        reply = QMessageBox.question(
+            self,
+            'Confirm Live Console Sync',
+            f'Please make sure Rock Band 4 is closed on your console ({console_ip}) '
+            'and FTP is enabled before syncing RB4DX assets.\n\n'
+            'Your settings and customs in /data/RB4DX/ will not be touched.\n\n'
+            'Proceed with Check & Sync?',
+            QMessageBox.Yes | QMessageBox.Cancel,
+            QMessageBox.Yes,
+        )
+        return reply == QMessageBox.Yes
+
+    def start_console_sync(self):
+        """Check GitHub for newer Nightly (if needed) and FTP-sync only changed RB4DX assets to console."""
+        if self._sync_worker is not None or self._worker is not None or self._download_worker is not None:
+            return
+        console_ip = self.sync_ip_edit.text().strip()
+        if not console_ip:
+            QMessageBox.information(
+                self,
+                'Console IP Required',
+                'Enter your PS4/PS5 Console IP or click "Scan LAN" before syncing.',
+            )
+            return
+        if not self._confirm_close_game_before_sync(console_ip):
+            return
+
+        self.sync_advisory_frame.setVisible(False)
+        self.jump_to_merger_btn.setVisible(False)
+        self.busy_changed.emit(True)
+        self.status_message.emit(f'Checking & syncing RB4DX assets to {console_ip}...')
+
+        app_root = self._effective_root()
+        local_bundle = self.deluxe_path
+        ftp_port = int(self.settings.get('lan_ftp_port') or DEFAULT_FTP_PORT)
+        sync_mode = str(self.sync_mode_combo.currentData() or 'auto')
+        force_full = self.force_full_sync_cb.isChecked()
+        remove_obsolete = self.remove_obsolete_sync_cb.isChecked()
+        last_tag = str(self.settings.get('rb4dx_last_synced_tag') or '')
+        last_pub = str(self.settings.get('rb4dx_last_synced_published_at') or '')
+        runner = self._sync_runner
+
+        def _task(log_cb=None, progress_cb=None, cancel_check=None):
+            def _on_sync_progress(prog):
+                if not progress_cb:
+                    return
+                label = (
+                    f'Syncing {prog.file_index}/{prog.file_total} ({prog.percent}%) | '
+                    f'{format_byte_size(prog.bytes_sent)} / {format_byte_size(prog.total_bytes)} | '
+                    f'{prog.speed_mb_s:.1f} MB/s | ETA {format_eta(prog.eta_seconds)} | {prog.current_file}'
+                )
+                if prog.total_bytes > 0:
+                    progress_cb(prog.percent, 100, label)
+                else:
+                    progress_cb(prog.file_index, max(1, prog.file_total), label)
+
+            if runner is not None:
+                return runner(
+                    console_ip,
+                    local_bundle_path=local_bundle,
+                    last_synced_tag=last_tag,
+                    last_synced_published_at=last_pub,
+                    ftp_port=ftp_port,
+                    sync_mode=sync_mode,
+                    force_full=force_full,
+                    remove_obsolete=remove_obsolete,
+                    app_root=app_root,
+                    log_cb=log_cb,
+                    progress_cb=_on_sync_progress,
+                    cancel_check=cancel_check,
+                )
+            return check_download_and_sync_to_console(
+                console_ip,
+                local_bundle_path=local_bundle,
+                last_synced_tag=last_tag,
+                last_synced_published_at=last_pub,
+                ftp_port=ftp_port,
+                sync_mode=sync_mode,
+                force_full=force_full,
+                remove_obsolete=remove_obsolete,
+                app_root=app_root,
+                log_cb=log_cb,
+                progress_cb=_on_sync_progress,
+                cancel_check=cancel_check,
+            )
+
+        self._sync_worker = WorkerThread(_task)
+        self._sync_worker.log_line.connect(self.log_message.emit)
+        self._sync_worker.progress.connect(self.progress_changed.emit)
+        self._sync_worker.succeeded.connect(self._on_console_sync_done)
+        self._sync_worker.failed.connect(self._on_console_sync_failed)
+        self._sync_worker.finished.connect(self._clear_sync_worker)
+        self._refresh_state(emit_readiness=False)
+        self._sync_worker.start()
+
+    def _cancel_sync(self):
+        if self._sync_worker is not None:
+            self._sync_worker.request_cancel()
+            self.sync_cancel_btn.setEnabled(False)
+            self.status_message.emit('Canceling console sync...')
+
+    def _on_console_sync_done(self, payload):
+        result, synced_bundle, badge_text = payload
+        self._last_sync_result = result
+        if synced_bundle and Path(synced_bundle).exists():
+            self._set_deluxe(Path(synced_bundle), nightly_badge=badge_text or '', emit_sync=True)
+        if result.release_tag:
+            self.settings['rb4dx_last_synced_tag'] = result.release_tag
+        if result.published_at:
+            self.settings['rb4dx_last_synced_published_at'] = result.published_at
+        self.settings_changed.emit()
+        self._refresh_sync_badge()
+
+        summary = (
+            f'Console sync complete ({result.mode}): '
+            f'{result.uploaded_count} uploaded, {result.unchanged_count} unchanged'
+        )
+        if result.removed_count:
+            summary += f', {result.removed_count} removed'
+        self.status_message.emit(summary)
+        self.task_state_changed.emit('completed', 'Transfer Complete')
+
+        if result.plugin_binary_changed:
+            advisory = result.advisory_message or (
+                'RB4DX-Plugin.prx changed in this Nightly. Assets were synced, '
+                'but a one-time standalone PKG rebuild is recommended for new C++ plugin hooks.'
+            )
+            self.sync_advisory_label.setText(advisory)
+            self.jump_to_merger_btn.setVisible(True)
+            self.sync_advisory_frame.setVisible(True)
+            self.warning_message.emit('WARNING: ' + advisory)
+
+    def _on_console_sync_failed(self, err):
+        if 'cancel' in str(err).lower():
+            self.log_message.emit('[Sync] Console sync canceled (manifest left unchanged).')
+            self.status_message.emit('Console sync canceled.')
+            self.task_state_changed.emit('canceled', 'Canceled')
+            return
+        self.error_message.emit(f'[Sync] Console sync failed: {err}')
+        self.task_state_changed.emit('failed', 'Failed')
+        show_error_dialog(self, 'Console Sync Failed', str(err), icon=QMessageBox.Warning)
+
+    def _clear_sync_worker(self):
+        self._sync_worker = None
+        self.busy_changed.emit(False)
+        self._refresh_state(emit_readiness=False)
